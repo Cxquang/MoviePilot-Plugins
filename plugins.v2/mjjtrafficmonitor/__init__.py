@@ -2,16 +2,20 @@
 """MJJ 主机专用流量监控
 
 监控 https://share.cjy.me/users/userinfo/（MJJ 主机云评测平台 V3.0）账号的
-「主机专用流量」余额，低于阈值时通过 MoviePilot 消息渠道提醒充值；余额恢复后
-发送恢复通知。
+「主机专用流量」余额：每天早上推送一次流量早报，并按设定的周期监控检查，
+低于阈值时通过 MoviePilot 消息渠道提醒充值；余额恢复后发送恢复通知。
 
 实现要点：
 1. 账号密码登录（GET 取 CSRF Token -> POST /mjj6/），登录态 Cookie 持久化，
    失效后自动重新登录；
 2. 直接解析用户信息页 HTML（站点为服务端渲染，无独立 JSON 接口）：
    ``<li>主机专用流量: <code>10.0GB</code></li>``；
-3. 阈值与检查周期均可配置，默认每小时检查一次、剩余低于 2GB 时提醒；
-4. 低于阈值期间每次检查都提醒，余额回到阈值以上时发送一次恢复通知。
+3. 两套定时任务：
+   - 每日早报（默认每天 09:00）：无论流量是否充足都推送一次当前流量概况；
+   - 周期监控（默认每小时）：低于阈值时提醒充值，余额回到阈值以上时发送恢复通知；
+4. 周期监控默认「低于阈值期间每次检查都提醒」，可切换为「仅在刚跌破阈值时提醒一次」，
+   避免长时间不足时反复刷屏；
+5. 检查失败按相同错误去重提醒。
 """
 import re
 import threading
@@ -33,6 +37,9 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
 )
 CN_TZ = timezone(timedelta(hours=8))
+DATE_FMT = "%Y-%m-%d %H:%M:%S"
+# 早报发出后短时间内不再重复推送低流量提醒（早报已包含不足提示）
+DAILY_REPORT_GRACE_MINUTES = 5
 
 # 页面字段与展示名称（顺序即详情页展示顺序）
 TRAFFIC_FIELDS = [
@@ -57,11 +64,11 @@ class MjjTrafficMonitor(_PluginBase):
     # 插件名称
     plugin_name = "MJJ主机专用流量监控"
     # 插件描述
-    plugin_desc = "监控 MJJ 主机云评测平台（share.cjy.me）账号的主机专用流量余额，低于阈值时通过 MoviePilot 消息渠道提醒充值，余额恢复后发送恢复通知。"
+    plugin_desc = "监控 MJJ 主机云评测平台（share.cjy.me）账号的主机专用流量余额：每天早上推送流量早报，并按周期检查，低于阈值时通过 MoviePilot 消息渠道提醒充值，余额恢复后发送恢复通知。"
     # 插件图标
     plugin_icon = "Speedtest.png"
     # 插件版本
-    plugin_version = "1.0.1"
+    plugin_version = "1.0.2"
     # 插件作者
     plugin_author = "Cxquang"
     # 作者主页
@@ -78,6 +85,9 @@ class MjjTrafficMonitor(_PluginBase):
     _password: str = ""
     _threshold_gb: float = 2.0
     _cron: str = "0 * * * *"
+    _daily_report_enabled: bool = True
+    _daily_report_cron: str = "0 9 * * *"
+    _alert_every_check: bool = True
     _proxy: str = ""
     _use_system_proxy: bool = True
     _notify_on_error: bool = True
@@ -99,6 +109,11 @@ class MjjTrafficMonitor(_PluginBase):
         except (TypeError, ValueError):
             self._threshold_gb = 2.0
         self._cron = (config.get("cron") or "0 * * * *").strip() or "0 * * * *"
+        self._daily_report_enabled = bool(config.get("daily_report_enabled", True))
+        self._daily_report_cron = (
+            (config.get("daily_report_cron") or "0 9 * * *").strip() or "0 9 * * *"
+        )
+        self._alert_every_check = bool(config.get("alert_every_check", True))
         self._proxy = (config.get("proxy") or "").strip()
         self._use_system_proxy = bool(config.get("use_system_proxy", True))
         self._notify_on_error = bool(config.get("notify_on_error", True))
@@ -121,6 +136,9 @@ class MjjTrafficMonitor(_PluginBase):
             "password": self._password,
             "threshold_gb": self._threshold_gb,
             "cron": self._cron,
+            "daily_report_enabled": self._daily_report_enabled,
+            "daily_report_cron": self._daily_report_cron,
+            "alert_every_check": self._alert_every_check,
             "proxy": self._proxy,
             "use_system_proxy": self._use_system_proxy,
             "notify_on_error": self._notify_on_error,
@@ -136,29 +154,60 @@ class MjjTrafficMonitor(_PluginBase):
         return []
 
     def get_service(self) -> List[dict]:
-        """注册定时检查服务"""
-        if not self.get_state() or not self._cron:
+        """注册定时任务：周期监控 + 每日早报"""
+        if not self.get_state():
             return []
+        services: List[dict] = []
+
+        def add_service(service_id: str, name: str, cron: str, func):
+            trigger = self._build_trigger(cron, name)
+            if trigger:
+                services.append({
+                    "id": service_id,
+                    "name": name,
+                    "trigger": trigger,
+                    "func": func,
+                    "kwargs": {},
+                })
+
+        add_service(
+            "MjjTrafficMonitor", "MJJ主机专用流量检查",
+            self._cron, self.check_and_notify,
+        )
+        if self._daily_report_enabled:
+            add_service(
+                "MjjTrafficMonitorDaily", "MJJ流量每日早报",
+                self._daily_report_cron, self.send_daily_report,
+            )
+        return services
+
+    @staticmethod
+    def _build_trigger(cron: str, name: str) -> Optional[CronTrigger]:
+        """把 cron 表达式转成触发器，非法时记日志并跳过该任务"""
+        cron = (cron or "").strip()
+        if not cron:
+            return None
         try:
-            trigger = CronTrigger.from_crontab(self._cron)
+            return CronTrigger.from_crontab(cron)
         except Exception as e:
-            logger.error(f"MjjTrafficMonitor: cron 表达式不正确({self._cron}): {e}")
-            return []
-        return [{
-            "id": "MjjTrafficMonitor",
-            "name": "MJJ主机专用流量检查",
-            "trigger": trigger,
-            "func": self.check_and_notify,
-            "kwargs": {},
-        }]
+            logger.error(f"MjjTrafficMonitor: {name} cron 表达式不正确({cron}): {e}")
+            return None
 
     def get_api(self) -> List[Dict[str, Any]]:
-        return [{
-            "path": "/check",
-            "endpoint": self.api_check,
-            "methods": ["GET"],
-            "summary": "立即检查主机专用流量",
-        }]
+        return [
+            {
+                "path": "/check",
+                "endpoint": self.api_check,
+                "methods": ["GET"],
+                "summary": "立即检查主机专用流量",
+            },
+            {
+                "path": "/report",
+                "endpoint": self.api_report,
+                "methods": ["GET"],
+                "summary": "立即发送一次流量早报",
+            },
+        ]
 
     def api_check(self, **kwargs) -> Dict[str, Any]:
         """API：立即检查（详情页按钮）"""
@@ -169,25 +218,42 @@ class MjjTrafficMonitor(_PluginBase):
             "data": result,
         }
 
+    def api_report(self, **kwargs) -> Dict[str, Any]:
+        """API：立即发送早报（详情页按钮）"""
+        result = self.send_daily_report()
+        return {
+            "code": 0 if result.get("success") else 1,
+            "msg": result.get("message") or "早报已发送",
+            "data": result,
+        }
+
     def check_and_notify(self) -> Dict[str, Any]:
-        """执行一次检查并按结果通知"""
+        """周期监控：低于阈值时提醒充值，恢复时提醒"""
+        return self._run(daily=False)
+
+    def send_daily_report(self) -> Dict[str, Any]:
+        """每日早报：无论流量是否充足都推送一次概况"""
+        return self._run(daily=True)
+
+    def _run(self, daily: bool = False) -> Dict[str, Any]:
+        """执行一次检查（加锁，手动与定时互斥）"""
         if not self.get_state():
             return {"success": False, "message": "插件未启用或未配置账号密码"}
         if not self._lock.acquire(blocking=False):
             logger.info("MjjTrafficMonitor: 上一次检查尚未结束，跳过本次")
             return {"success": False, "message": "上一次检查仍在进行中"}
         try:
-            return self._do_check()
+            return self._do_check(daily=daily)
         finally:
             self._lock.release()
 
-    def _do_check(self) -> Dict[str, Any]:
+    def _do_check(self, daily: bool = False) -> Dict[str, Any]:
         """登录 -> 抓取用户信息页 -> 解析流量 -> 判断并通知"""
         now = datetime.now(CN_TZ)
-        logger.info("MjjTrafficMonitor: 开始检查主机专用流量")
+        action = "每日早报" if daily else "检查"
+        logger.info(f"MjjTrafficMonitor: 开始{action}主机专用流量")
         try:
-            session, html = self._get_session()
-            data = self._parse_userinfo(html)
+            data = self._fetch_userinfo()
             dedicated_gb = data.get("dedicated_gb")
             if dedicated_gb is None:
                 raise RuntimeError("未能从用户信息页解析出「主机专用流量」，站点结构可能已调整")
@@ -195,23 +261,43 @@ class MjjTrafficMonitor(_PluginBase):
             below = dedicated_gb < self._threshold_gb
             state = self.get_data("alert_state") or {}
             was_below = bool(state.get("below"))
+            last_alert_at = state.get("last_alert_at") or ""
+            last_report_at = state.get("last_report_at") or ""
 
-            if below:
-                self._notify_low(data)
+            notified_low = False
+            if daily:
+                # 早报无论是否低于阈值都推送；低于阈值时顺带刷新低流量提醒时间
+                self._notify_daily(data, dedicated_gb, below)
+                last_report_at = now.strftime(DATE_FMT)
+                notified_low = below
+            elif below:
+                # 早报刚发过就不再重复提醒（早报里已包含「不足」提示）
+                recent_report = self._within_minutes(
+                    now, last_report_at, DAILY_REPORT_GRACE_MINUTES
+                )
+                if not recent_report and (self._alert_every_check or not was_below):
+                    self._notify_low(data)
+                    notified_low = True
             elif was_below:
                 self._notify_recovered(data)
 
+            if notified_low:
+                last_alert_at = now.strftime(DATE_FMT)
+
             self.save_data("alert_state", {
                 "below": below,
-                "updated_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+                "updated_at": now.strftime(DATE_FMT),
+                "last_alert_at": last_alert_at,
+                "last_report_at": last_report_at,
             })
             # 检查成功则清除历史错误，便于下次出现新错误时再次提醒
             self.save_data("last_error", "")
 
             result = {
                 "success": True,
-                "time": now.strftime("%Y-%m-%d %H:%M:%S"),
-                "message": "检查完成",
+                "daily": daily,
+                "time": now.strftime(DATE_FMT),
+                "message": "早报已发送" if daily else "检查完成",
                 "below": below,
                 "threshold_gb": self._threshold_gb,
                 "dedicated_gb": round(dedicated_gb, 3),
@@ -222,7 +308,7 @@ class MjjTrafficMonitor(_PluginBase):
             self._last_result = result
             self.save_data("last_result", result)
             logger.info(
-                f"MjjTrafficMonitor: 检查完成，主机专用流量 "
+                f"MjjTrafficMonitor: {action}完成，主机专用流量 "
                 f"{data.get('fields', {}).get('主机专用流量', '未知')}"
                 f"（{dedicated_gb:.2f}GB），阈值 {self._threshold_gb:g}GB，"
                 f"{'低于阈值' if below else '正常'}"
@@ -230,11 +316,12 @@ class MjjTrafficMonitor(_PluginBase):
             return result
         except Exception as e:
             message = str(e) or e.__class__.__name__
-            logger.error(f"MjjTrafficMonitor: 检查失败 - {message}")
+            logger.error(f"MjjTrafficMonitor: {action}失败 - {message}")
             self._notify_error(message)
             result = {
                 "success": False,
-                "time": now.strftime("%Y-%m-%d %H:%M:%S"),
+                "daily": daily,
+                "time": now.strftime(DATE_FMT),
                 "message": message,
                 "threshold_gb": self._threshold_gb,
                 "fields": {},
@@ -243,7 +330,23 @@ class MjjTrafficMonitor(_PluginBase):
             self.save_data("last_result", result)
             return result
 
+    @staticmethod
+    def _within_minutes(now: datetime, timestamp: str, minutes: int) -> bool:
+        """判断时间戳是否落在最近 minutes 分钟内"""
+        if not timestamp:
+            return False
+        try:
+            last = datetime.strptime(timestamp, DATE_FMT).replace(tzinfo=CN_TZ)
+        except (TypeError, ValueError):
+            return False
+        return now - last < timedelta(minutes=minutes)
+
     # ---------- 登录与会话 ----------
+
+    def _fetch_userinfo(self) -> Dict[str, Any]:
+        """获取已登录会话并解析用户信息页"""
+        _, html = self._get_session()
+        return self._parse_userinfo(html)
 
     def _get_session(self) -> Tuple[requests.Session, str]:
         """获取已登录会话，返回 (session, 用户信息页 HTML)"""
@@ -413,6 +516,31 @@ class MjjTrafficMonitor(_PluginBase):
         )
         self._send("MJJ 主机专用流量已恢复", text)
 
+    def _notify_daily(self, data: Dict[str, Any], dedicated_gb: float, below: bool):
+        """每日早报：完整流量概况 + 当前是否低于阈值"""
+        fields = data.get("fields") or {}
+        lines = [
+            f"主机专用流量：{fields.get('主机专用流量', '未知')}"
+            f"（剩余 {dedicated_gb:.2f}GB / 阈值 {self._threshold_gb:g}GB）",
+            f"隧道专用流量：{fields.get('隧道专用流量', '未知')}",
+            f"通用流量：{fields.get('通用流量', '未知')}",
+            f"已评测流量：{fields.get('已评测流量', '未知')}",
+            f"被评测流量：{fields.get('被评测流量', '未知')}",
+        ]
+        if data.get("service_status"):
+            lines.append(f"服务状态：{data['service_status']}")
+        if data.get("last_used"):
+            lines.append(f"上次使用时间：{data['last_used']}")
+        lines.append(f"检查时间：{datetime.now(CN_TZ):%Y-%m-%d %H:%M:%S}")
+        lines.append("")
+        if below:
+            lines.append("⚠️ 主机专用流量已低于阈值，请及时充值。")
+        else:
+            lines.append("✅ 主机专用流量正常，暂无需充值。")
+        lines.append(USERINFO_URL)
+        title = "MJJ 每日流量早报" + ("（流量不足）" if below else "")
+        self._send(title, "\n".join(lines))
+
     def _notify_error(self, message: str):
         """检查失败通知：相同错误只提醒一次，避免周期性刷屏"""
         if not self._notify_on_error:
@@ -471,7 +599,7 @@ class MjjTrafficMonitor(_PluginBase):
                         ]},
                         {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
                             {"component": "VTextField", "props": {
-                                "model": "cron", "label": "检查周期（Cron）",
+                                "model": "cron", "label": "监控检查周期（Cron）",
                                 "placeholder": "默认每小时：0 * * * *"
                             }}
                         ]},
@@ -479,6 +607,27 @@ class MjjTrafficMonitor(_PluginBase):
                             {"component": "VTextField", "props": {
                                 "model": "proxy", "label": "代理地址（可选，优先于系统代理）",
                                 "placeholder": "http://127.0.0.1:7890"
+                            }}
+                        ]},
+                    ]},
+                    {"component": "VRow", "content": [
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VSwitch", "props": {
+                                "model": "daily_report_enabled",
+                                "label": "发送每日流量早报"
+                            }}
+                        ]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VTextField", "props": {
+                                "model": "daily_report_cron", "label": "每日早报时间（Cron）",
+                                "placeholder": "默认每天早上 9 点：0 9 * * *"
+                            }}
+                        ]},
+                        {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [
+                            {"component": "VSwitch", "props": {
+                                "model": "alert_every_check",
+                                "label": "低于阈值时每次检查都提醒",
+                                "placeholder": "关闭后仅在刚跌破阈值时提醒一次（早报仍会每天提示）"
                             }}
                         ]},
                     ]},
@@ -502,8 +651,9 @@ class MjjTrafficMonitor(_PluginBase):
                     {"component": "VAlert", "props": {
                         "type": "info",
                         "variant": "tonal",
-                        "text": "登录 share.cjy.me 后解析账号的「主机专用流量」余额：低于阈值时每次检查都会提醒，"
-                                "余额回到阈值以上时发送一次恢复通知。默认每小时检查一次、剩余低于 2GB 提醒。"
+                        "text": "登录 share.cjy.me 后解析账号的「主机专用流量」余额：每天按早报时间推送一次流量概况；"
+                                "监控周期内低于阈值时提醒充值（默认每次检查都提醒，可关闭为仅在跌破阈值时提醒一次），"
+                                "余额回到阈值以上时发送一次恢复通知。默认每小时检查、每天早上 9 点发送早报、剩余低于 2GB 提醒。"
                                 "站点每周一会将专用流量按比例转换为通用流量，周一余额下降属于正常现象。"
                                 "代理优先级：上方代理地址 > MP 系统代理（开关开启时）> 直连。"
                     }},
@@ -515,6 +665,9 @@ class MjjTrafficMonitor(_PluginBase):
             "password": "",
             "threshold_gb": 2,
             "cron": "0 * * * *",
+            "daily_report_enabled": True,
+            "daily_report_cron": "0 9 * * *",
+            "alert_every_check": True,
             "proxy": "",
             "use_system_proxy": True,
             "notify_on_error": True,
@@ -533,6 +686,7 @@ class MjjTrafficMonitor(_PluginBase):
             }]
 
         r = self._last_result or self.get_data("last_result") or {}
+        state = self.get_data("alert_state") or {}
         fields = r.get("fields") or {}
         content: List[dict] = [
             {"component": "VRow", "content": [
@@ -552,7 +706,7 @@ class MjjTrafficMonitor(_PluginBase):
                     {"component": "VStat", "props": {"name": "上次检查", "value": r.get("time") or "未执行"}}
                 ]},
                 {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [
-                    {"component": "VStat", "props": {"name": "检查周期", "value": self._cron}}
+                    {"component": "VStat", "props": {"name": "监控周期", "value": self._cron}}
                 ]},
             ]},
         ]
@@ -568,6 +722,30 @@ class MjjTrafficMonitor(_PluginBase):
             })
         if detail_cols:
             content.append({"component": "VRow", "content": detail_cols})
+
+        content.append({"component": "VRow", "content": [
+            {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [
+                {"component": "VStat", "props": {
+                    "name": "每日早报",
+                    "value": self._daily_report_cron if self._daily_report_enabled else "已关闭",
+                }}
+            ]},
+            {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [
+                {"component": "VStat", "props": {
+                    "name": "上次早报", "value": state.get("last_report_at") or "未执行",
+                }}
+            ]},
+            {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [
+                {"component": "VStat", "props": {
+                    "name": "服务状态", "value": r.get("service_status") or "未获取",
+                }}
+            ]},
+            {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [
+                {"component": "VStat", "props": {
+                    "name": "上次使用时间", "value": r.get("last_used") or "未获取",
+                }}
+            ]},
+        ]})
 
         if r.get("success") is False:
             content.append({"component": "VAlert", "props": {
@@ -585,9 +763,13 @@ class MjjTrafficMonitor(_PluginBase):
             }})
 
         content.append({"component": "VRow", "content": [
-            {"component": "VCol", "props": {"cols": 12}, "content": [
+            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
                 {"component": "VBtn", "props": {"color": "primary", "block": True, "text": "立即检查"},
                  "events": {"click": {"api": "plugin/MjjTrafficMonitor/check", "method": "get"}}}
+            ]},
+            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
+                {"component": "VBtn", "props": {"color": "secondary", "block": True, "text": "立即发送早报"},
+                 "events": {"click": {"api": "plugin/MjjTrafficMonitor/report", "method": "get"}}}
             ]},
         ]})
 
