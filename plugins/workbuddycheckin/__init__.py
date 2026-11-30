@@ -5,6 +5,7 @@ WorkBuddy + Trae 每日自动签到插件
 - Trae：通过 refreshToken 调 Trae（api.trae.cn）接口领取每日签到积分
 支持：定时签到、详情页一键签到、远程命令/API 触发、消息通知策略配置。
 """
+import base64
 import hashlib
 import json
 import platform
@@ -13,7 +14,7 @@ import secrets
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import List, Dict
 
 import requests
@@ -45,7 +46,7 @@ class WorkBuddyCheckin(_PluginBase):
     # 插件元数据
     plugin_name = "WorkBuddyCheckin"
     plugin_desc = "WorkBuddy 与 Trae 每日自动签到：自动领取积分，支持设置页保存后立即执行一次、定时签到、远程触发、消息通知策略。"
-    plugin_version = "1.7.1"
+    plugin_version = "1.8.0"
     plugin_author = "Cxquang"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/autosignin.png"
     plugin_order = 100
@@ -69,6 +70,7 @@ class WorkBuddyCheckin(_PluginBase):
     _trae_device_id = ""
     _trae_machine_id = ""
     _trae_client_id = ""      # 可选：替换默认 ClientID（不同客户端版本签发的 token 可能不同）
+    _trae_token_expire = ""   # AccessToken 过期时间（由 /trae 指令从登录态脚本输出中解析）
 
     def init_plugin(self, config: dict = None):
         """初始化插件配置"""
@@ -101,6 +103,7 @@ class WorkBuddyCheckin(_PluginBase):
         self._trae_device_id = (config.get("trae_device_id") or "").strip()
         self._trae_machine_id = (config.get("trae_machine_id") or "").strip()
         self._trae_client_id = (config.get("trae_client_id") or "").strip()
+        self._trae_token_expire = (config.get("trae_token_expire") or "").strip()
         # Trae 客户端版本：填写真实客户端版本（如 2.3.76922），版本和随机设备指纹
         # 是服务端 9074 风控的关键维度——实测：真实指纹+真实版本 code=0 成功，
         # 随机指纹+旧版本 code=9074 拒绝
@@ -166,6 +169,17 @@ class WorkBuddyCheckin(_PluginBase):
             "desc": "Trae签到",
             "category": "签到管理",
             "data": {"action": "trae_checkin"}
+        }, {
+            # /trae 指令：微信/企业微信直接发「/trae + 登录态脚本输出」，把
+            # AccessToken / RefreshToken / User ID / Device ID / 客户端版本 / 过期时间
+            # 增量写回配置，免去进设置页手动粘贴。show=False 只是不列进指令菜单
+            #（该指令必须带参数才有意义），不影响指令本身可用。
+            "cmd": "/trae",
+            "event": EventType.PluginAction,
+            "desc": "Trae Token 更新（/trae 后粘贴登录态脚本输出）",
+            "category": "签到管理",
+            "show": False,
+            "data": {"action": "trae_update"}
         }]
 
     @eventmanager.register(EventType.PluginAction)
@@ -179,6 +193,10 @@ class WorkBuddyCheckin(_PluginBase):
             result = self._do_checkin()
         elif action == "trae_checkin":
             result = self._trae_do_checkin()
+        elif action == "trae_update":
+            # /trae 指令：解析消息里的 Trae 登录数据并增量更新配置
+            self._handle_trae_update(str(event_data.get("arg_str") or ""))
+            return
         else:
             return
         self._notify_result(result)
@@ -512,6 +530,308 @@ class WorkBuddyCheckin(_PluginBase):
 
     # ==================== Trae 签到逻辑 ====================
 
+    # ==================== /trae 指令：登录态数据热更新 ====================
+
+    @staticmethod
+    def _trae_parse_login_data(text: str) -> Dict[str, str]:
+        """解析 Trae 登录态脚本输出，返回可直接写入配置的字段
+
+        兼容两种写法：
+        1) 脚本原样输出（「字段 : 值」逐行 + ===== 分节 + token 单独成行）；
+        2) 手写「字段: 值」多行（Access Token: eyJ... / RefreshToken: xxx）。
+        只返回解析到的字段，未解析到的键不出现——调用方做增量更新，
+        不会把已配置好的其他项清空。
+        """
+        data: Dict[str, str] = {}
+        if not text:
+            return data
+        raw = text.replace("\r\n", "\n").replace("\r", "\n")
+
+        # 聊天软件常把多行压成一行（或把「==========」分隔线粘在字段后面），
+        # 这里在已知字段标签前补回换行，保证逐行解析与单行粘贴都能命中
+        label = (r"(?:User\s*ID|Device\s*ID|客户端版本|IDE\s*版本|Client\s*Version"
+                 r"|Access\s*Token\s*过期|AccessToken\s*过期|过期时间|Expire[sd]?"
+                 r"|Refresh\s*Token|RefreshToken|Access\s*Token|AccessToken"
+                 r"|Token\s*长度|Token\s*校验)")
+        raw = re.sub(r"[ \t=]*(" + label + r")[ \t]*[:：]",
+                     lambda m: "\n" + m.group(1) + " : ", raw)
+        raw = re.sub(r"[ \t=]{3,}", "\n", raw)
+
+        def grab(pattern: str) -> str:
+            match = re.search(pattern, raw, re.IGNORECASE | re.MULTILINE)
+            return match.group(1).strip().strip('"') if match else ""
+
+        uid = grab(r"^[ \t]*(?:User\s*ID|用户\s*ID|userId|x-uid)[ \t]*[:：=][ \t]*([0-9A-Za-z_-]+)")
+        if uid:
+            data["trae_uid"] = uid
+        device_id = grab(
+            r"^[ \t]*(?:Device\s*ID|设备\s*ID|deviceId)[ \t]*[:：=][ \t]*([0-9A-Za-z_-]+)")
+        if device_id:
+            data["trae_device_id"] = device_id
+        version = grab(
+            r"^[ \t]*(?:客户端版本|IDE\s*版本|Client\s*Version|client_version)"
+            r"[ \t]*[:：=][ \t]*v?([0-9][0-9A-Za-z._-]*)")
+        if version:
+            data["trae_ide_version"] = version
+        expire = grab(
+            r"^[ \t]*(?:Access\s*Token\s*过期|AccessToken\s*过期|过期时间|Expire[sd]?)"
+            r"[ \t]*[:：=][ \t]*([0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9:.]*Z?)")
+        if expire:
+            data["trae_token_expire"] = expire
+
+        # AccessToken：优先抓 JWT（脚本里常混有剪贴板提示等干扰文字）
+        jwt = re.search(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", raw)
+        if jwt:
+            data["trae_access_token"] = jwt.group(0)
+        else:
+            token = grab(r"^[ \t]*(?:Access\s*Token|AccessToken|access_token)[ \t]*[:：=][ \t]*(\S{40,})")
+            if token:
+                data["trae_access_token"] = token
+
+        # RefreshToken：优先取「Refresh Token」分节（===== 下面第一行），其次取标签行
+        refresh = ""
+        section = re.search(
+            r"^[ \t=]*Refresh\s*Token[^\n]*\n(?:[ \t=]*\n)*[ \t=]*([A-Za-z0-9+/=_.\-]{16,})",
+            raw, re.IGNORECASE | re.MULTILINE)
+        if section:
+            refresh = section.group(1).strip()
+        if not refresh:
+            refresh = grab(
+                r"^[ \t]*(?:Refresh\s*Token|RefreshToken|refresh_token)[ \t]*[:：=][ \t]*(\S{16,})")
+        if refresh:
+            data["trae_refresh_token"] = refresh
+        return data
+
+    def _handle_trae_update(self, arg: str):
+        """处理 /trae 指令：把聊天里粘贴的登录态数据增量写入配置并回发结果
+
+        设计要点：
+        - 只覆盖解析到的字段，其余配置原样保留，避免误清空 Device ID / 客户端版本；
+        - 写入后立即用新 token 查一次状态做在线校验，校验失败也算更新成功（可能只是网络问题）；
+        - 结果无条件通过消息渠道回发（不受「通知策略」限制），因为这是用户主动发起的操作。
+        """
+        text = (arg or "").strip()
+        if not text:
+            self._notify_trae_update(
+                "Trae Token 更新：缺少数据\n\n"
+                "用法：把登录态脚本的输出整段贴在 /trae 后面一起发，例如\n"
+                "/trae\n"
+                "User ID: 1536465181611563\n"
+                "Device ID: 76313742634011\n"
+                "客户端版本: 2.3.76922\n"
+                "AccessToken 过期: 2026-12-06T17:34:59.500Z\n"
+                "Access Token: eyJ...\n"
+                "RefreshToken: HBJs-...\n\n"
+                "也可以直接把脚本输出整段粘贴（含「========== Trae 登录信息 ==========」等分隔行）——\n"
+                "解析到什么就更新什么，没写的项保持原值")
+            return
+
+        fields = self._trae_parse_login_data(text)
+        if fields.get("trae_access_token"):
+            token = fields["trae_access_token"]
+            # JWT 里的 exp/id 才是权威值：脚本没写、或写的是旧值时都按 token 自身校准
+            jwt_expire = self._trae_jwt_expire(token)
+            if jwt_expire is not None:
+                # 存本地时间（不带 Z），详情页直接展示，避免 UTC 反复换算
+                fields["trae_token_expire"] = jwt_expire.strftime("%Y-%m-%d %H:%M:%S")
+            if not fields.get("trae_uid"):
+                jwt_uid = self._trae_jwt_uid(token)
+                if jwt_uid:
+                    fields["trae_uid"] = jwt_uid
+        if not fields:
+            self._notify_trae_update(
+                "Trae Token 更新失败：没有识别到任何字段\n\n"
+                "至少需要一行「Access Token: eyJ...」（或脚本里以 eyJ 开头的完整 JWT）。\n"
+                "常见原因：token 被聊天软件截断、换行丢失，或粘贴内容不是登录态脚本的输出")
+            return
+
+        config = self.get_config() or {}
+        labels = {
+            "trae_access_token": "Access Token",
+            "trae_refresh_token": "RefreshToken",
+            "trae_uid": "User ID",
+            "trae_device_id": "Device ID",
+            "trae_ide_version": "客户端版本",
+            "trae_token_expire": "过期时间",
+        }
+        changed = []
+        for key, value in fields.items():
+            if key == "trae_access_token":
+                logger.info(f"WorkBuddyCheckin: /trae 解析到 Access Token（长度 {len(value)}）")
+                changed.append(f"· Access Token（长度 {len(value)}）")
+            elif key == "trae_refresh_token":
+                logger.info(f"WorkBuddyCheckin: /trae 解析到 RefreshToken（长度 {len(value)}）")
+                changed.append(f"· RefreshToken（长度 {len(value)}）")
+            else:
+                logger.info(f"WorkBuddyCheckin: /trae 解析到 {labels.get(key, key)} = {value}")
+                changed.append(f"· {labels.get(key, key)}：{value}")
+
+        # 先用新数据在线校验，确认可用再落库——避免粘错 token 把原本能用的配置覆盖掉
+        new_token = fields.get("trae_access_token") or self._trae_access_token
+        new_uid = fields.get("trae_uid") or self._trae_uid
+        state, verify_text = self._trae_verify_token(new_token, new_uid)
+        if state == "invalid":
+            self._notify_trae_update(
+                "Trae Token 更新已取消：新 Token 校验未通过，原配置保持不变\n\n"
+                + "\n".join(changed) + "\n\n"
+                + f"校验结果：{verify_text}\n\n"
+                + "请确认粘贴的是最新登录态；若原 Token 已过期，可先重新提取后再发一次")
+            return
+        if state == "expired":
+            self._notify_trae_update(
+                "Trae Token 更新已取消：粘贴的 Token 已过期\n\n"
+                + "\n".join(changed) + "\n\n"
+                + f"{verify_text}\n"
+                + "请重新运行登录态脚本取一份新 Token 后再发")
+            return
+
+        for key, value in fields.items():
+            config[key] = value
+        config["last_trae_token_update"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            self.update_config(config)
+        except Exception as e:
+            logger.error(f"WorkBuddyCheckin: /trae 保存配置失败: {e}")
+            self._notify_trae_update(f"Trae Token 更新失败：保存配置出错\n{e}")
+            return
+
+        # 同步内存中的运行时属性，本次会话后续签到立即生效（无需重载插件）
+        self._trae_access_token = self._extract_jwt(config.get("trae_access_token") or "")
+        self._trae_refresh_token = (config.get("trae_refresh_token") or "").strip()
+        self._trae_uid = (config.get("trae_uid") or "").strip()
+        self._trae_device_id = (config.get("trae_device_id") or "").strip()
+        self._trae_ide_version = (config.get("trae_ide_version") or "").strip() or TRAE_IDE_VERSION
+        self._trae_ide_version_code = self._trae_ide_version.replace(".", "") \
+            if self._trae_ide_version != TRAE_IDE_VERSION else TRAE_IDE_VERSION_CODE
+        self._trae_token_expire = (config.get("trae_token_expire") or "").strip()
+
+        lines = [f"Trae Token 更新成功（{len(fields)} 项）", ""] + changed
+        expire_text = self._trae_expire_text(self._trae_token_expire) if self._trae_token_expire else ""
+        if expire_text:
+            lines.append(f"· 有效期至：{expire_text}")
+        if verify_text:
+            lines.append("")
+            lines.append(f"校验：{verify_text}")
+        script_check = self._trae_parse_script_check(text)
+        if script_check and verify_text:
+            lines.append(f"脚本自检：{script_check}")
+        if not self._trae_enabled:
+            lines.append("")
+            lines.append("⚠ 注意：Trae 签到当前未启用，请到插件设置打开「启用 Trae 签到」")
+
+        logger.info(f"WorkBuddyCheckin: /trae 指令更新完成，共 {len(fields)} 项")
+        self._notify_trae_update("\n".join(lines))
+
+    @staticmethod
+    def _trae_expire_text(expire: str) -> str:
+        """把过期时间格式化为「2026-12-06 17:34（剩余 6 天）」"""
+        raw = (expire or "").strip()
+        if not raw:
+            return "未知"
+        utc = raw.endswith("Z")
+        try:
+            moment = datetime.strptime(raw[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")
+        except (ValueError, TypeError):
+            return raw
+        if utc:
+            # 脚本给的是 UTC（结尾 Z），换成本地时间再算剩余天数
+            moment = moment - timedelta(seconds=time.timezone)
+        seconds = int((moment - datetime.now()).total_seconds())
+        text = moment.strftime("%Y-%m-%d %H:%M")
+        if seconds <= 0:
+            return f"{text}（已过期 {-(-seconds // 86400)} 天）"
+        if seconds < 86400:
+            return f"{text}（今天到期）"
+        # 向上取整：token 还剩 9.9 天时说「剩余 10 天」，避免看起来凭空少一天
+        days = -(-seconds // 86400)
+        return f"{text}（剩余 {days} 天）"
+
+    @staticmethod
+    def _trae_jwt_claims(token: str) -> dict:
+        """读取 JWT payload（不验签，只取 exp / id 这类提示用信息）"""
+        parts = (token or "").split(".")
+        if len(parts) != 3:
+            return {}
+        try:
+            payload = parts[1] + "=" * (-len(parts[1]) % 4)
+            data = json.loads(base64.urlsafe_b64decode(payload.encode()).decode("utf-8", "ignore"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    @classmethod
+    def _trae_jwt_expire(cls, token: str):
+        """从 JWT payload 里读出 exp 并转成本地时间；解不出返回 None"""
+        claims = cls._trae_jwt_claims(token)
+        nested = claims.get("data") if isinstance(claims.get("data"), dict) else {}
+        exp = claims.get("exp") or nested.get("exp")
+        try:
+            return datetime.fromtimestamp(int(exp)) if exp else None
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _trae_jwt_uid(cls, token: str) -> str:
+        """JWT 里的用户 id（签名主体），聊天里没写 User ID 时用它兜底"""
+        claims = cls._trae_jwt_claims(token)
+        nested = claims.get("data") if isinstance(claims.get("data"), dict) else {}
+        for holder in (claims, nested):
+            value = (holder.get("id") or holder.get("uid")
+                     or holder.get("user_id") or holder.get("userId"))
+            if value:
+                return str(value).strip()
+        return ""
+
+    @staticmethod
+    def _trae_parse_script_check(text: str) -> str:
+        """抓取脚本里自带的「Token 校验」结论行，用于回执对照（不写入配置）"""
+        match = re.search(
+            r"^[ \t]*(?:Token\s*校验|Token\s*Check)[ \t]*[:：][ \t]*(.+)$",
+            text or "", re.IGNORECASE | re.MULTILINE)
+        return match.group(1).strip() if match else ""
+
+    def _trae_verify_token(self, token: str = "", uid: str = "") -> tuple:
+        """用指定 token 在线校验一次，返回 (状态, 可读结论)
+
+        状态取值：ok / invalid（鉴权被拒，不应写入配置）/ expired（本地判定已过期）/
+        unknown（网络或其它异常，无法判定——此时按可用处理，只是提示校验未完成）。
+        """
+        token = self._extract_jwt(token or self._trae_access_token)
+        uid = (uid or self._trae_uid or "").strip()
+        if not token:
+            return "unknown", "未提供 Access Token，跳过校验"
+        expire = self._trae_jwt_expire(token)
+        if expire is not None and expire < datetime.now():
+            return "expired", f"Token 已于 {expire.strftime('%Y-%m-%d %H:%M')} 过期"
+        if not uid:
+            return "unknown", "未填写 User ID，跳过在线校验"
+        try:
+            status = self._trae_get_status(token)
+        except TokenInvalidError as e:
+            return "invalid", f"❌ 鉴权被拒（{e.detail or '未知原因'}）"
+        except Exception as e:
+            logger.warning(f"WorkBuddyCheckin: /trae 在线校验失败: {e}")
+            return "unknown", f"⚠ 在线校验未完成（{e}）"
+        code = status.get("code", -1)
+        if code == 0:
+            return "ok", (f"✅ 有效（今日已签到={bool(status.get('checked_in'))}，"
+                          f"基础积分={status.get('credits', '?')}）")
+        if code == 1001:
+            return "invalid", "❌ 状态接口返回 1001（鉴权失败），请重新提取完整 Access Token"
+        return "unknown", f"⚠ 状态接口返回 code={code} {status.get('message', '')}"
+
+    def _notify_trae_update(self, text: str):
+        """回发 /trae 指令的执行结果（不受「通知策略」限制，用户主动操作必定回执）"""
+        title = "Trae Token 更新"
+        try:
+            kwargs = {"title": title, "text": text}
+            if self._message_type:
+                kwargs["mtype"] = NotificationType[self._message_type]
+            self.post_message(**kwargs)
+            logger.info(f"WorkBuddyCheckin: Token 更新结果已回发 -> {text.splitlines()[0]}")
+        except Exception as e:
+            logger.error(f"WorkBuddyCheckin: 回发 Token 更新结果失败: {e}")
+
     def _trae_headers(self, access_token: str) -> dict:
         """构建 Trae 客户端同款鉴权头（设备指纹长期复用，避免被识别为旁路请求）"""
         system = platform.system()
@@ -779,12 +1099,13 @@ class WorkBuddyCheckin(_PluginBase):
             code = status.get("code", -1)
             if code == 1001:
                 return self._finish(
-                    "fail", "Trae签到失败：Token 无效",
-                    f"状态接口返回 code=1001（鉴权失败）。\n"
-                    f"当前 AccessToken 长度 {len(self._trae_access_token)} 字符，"
-                    "完整 JWT 约 1000 字符、以 eyJ 开头、三段用英文句点分隔。\n"
-                    "请重新从桌面 trae_token.txt 复制完整 token 粘贴（不要带标签文字、换行或空格），"
-                    "保存后再执行一次", prefix="trae")
+                    "fail", "Trae签到失败：Token 已失效",
+                    f"状态接口返回 code=1001（鉴权失败），当前 Token 已过期或被服务端作废。\n\n"
+                    "最快的更新方式：在企业微信/微信直接发「/trae」，把登录态脚本的输出整段贴在后面一起发，"
+                    "插件会自动解析并更新 Token（不用进设置页）。\n\n"
+                    f"也可以进设置页手动粘贴：当前 AccessToken 长度 {len(self._trae_access_token)} 字符，"
+                    "完整 JWT 约 1000 字符、以 eyJ 开头、三段用英文句点分隔（不要带标签文字或换行）",
+                    prefix="trae")
             if code != 0:
                 return self._finish(
                     "fail", "Trae签到失败",
@@ -844,6 +1165,7 @@ class WorkBuddyCheckin(_PluginBase):
             return self._finish(
                 "token_invalid", "Trae签到失败：令牌获取失败",
                 f"{e.detail or '未知错误'}\n\n"
+                "最快的更新方式：在微信/企业微信发「/trae」+ 登录态脚本输出，自动更新全部令牌配置。\n\n"
                 "常见解决办法：\n"
                 "1. 优先使用 Access Token（从客户端登录态直接提取，绕过换 token 步骤）\n"
                 "2. 若必须用 RefreshToken，请确认 ClientID 与签发 refreshToken 的客户端版本匹配\n"
@@ -1008,7 +1330,9 @@ class WorkBuddyCheckin(_PluginBase):
                             "placeholder": "粘贴 Trae 登录态中的 token（eyJ 开头的 JWT）",
                             "rows": 2,
                             "hint": "直接调用签到接口，最稳定；从客户端 storage.json 解密出来的登录态 JSON 里的 token 字段。"
-                                    "有效期约 15-30 天，过期后需重新提取"
+                                    "有效期约 15-30 天。过期后不用进设置页：在企业微信/微信直接发「/trae」指令，"
+                                    "把登录态脚本的输出整段贴在后面一起发，插件会自动解析并更新（token/RefreshToken/"
+                                    "User ID/Device ID/客户端版本/过期时间）"
                         }
                     },
                     {
@@ -1125,6 +1449,7 @@ class WorkBuddyCheckin(_PluginBase):
             "trae_device_id": "",
             "trae_machine_id": "",
             "trae_ide_version": "",
+            "trae_token_expire": "",
             "run_once": False,
         }
 
@@ -1180,6 +1505,14 @@ class WorkBuddyCheckin(_PluginBase):
             trae_rows.append(self._stat_row("令牌来源", "RefreshToken（自动续期）"))
         if self._trae_uid:
             trae_rows.append(self._stat_row("User ID", self._trae_uid))
+        token_expire = (config.get("trae_token_expire") or "").strip()
+        if token_expire:
+            expire_value = self._trae_expire_text(token_expire)
+            expire_class = "text-error" if "已过期" in expire_value else ""
+            trae_rows.append(self._stat_row("Token 过期", expire_value, expire_class))
+        last_update = (config.get("last_trae_token_update") or "").strip()
+        if last_update:
+            trae_rows.append(self._stat_row("Token 最近更新", last_update))
         if trae_last_result:
             trae_rows.append(self._stat_row("上次签到", f"{trae_last_result}（{trae_last_time}）"))
 
