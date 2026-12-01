@@ -60,6 +60,15 @@ SIZE_FIELDS = [name for name, _ in TRAFFIC_FIELDS]
 TEXT_FIELDS = ["服务状态", "上次使用时间"]
 # 登录页表单特征：页面上出现任一即视为未登录
 LOGIN_FORM_MARKERS = ('id="id_username"', 'name="username"')
+# 登录后才有的导航/版式特征：出现任一即可判定已登录
+# （用户中心页可能不再直接展示「主机专用流量」字样，不能只靠字段名判断）
+LOGGED_IN_MARKERS = ("我的主机", "我的隧道", "流量记录", "快捷入口", "ws-metric")
+# 站点登录成功后下发的 Cookie（Django 默认 sessionid，改版后可能换名）
+SESSION_COOKIE_HINTS = ("sessionid", "session", "sid")
+# 「主机专用流量」字段在页面上的可能写法（新版页面可能只写「专用流量」）
+DEDICATED_LABELS = ("主机专用流量", "主机流量", "专用流量", "剩余流量")
+# 容量文本：10.0GB / 800 MB / 0B / 1.5 TB
+SIZE_PATTERN = r"[0-9]+(?:\.[0-9]+)?\s*[KMGTP]?B"
 # 单位 -> GB 换算系数
 SIZE_UNITS = {
     "B": 1 / 1024 ** 3,
@@ -79,7 +88,7 @@ class MjjTrafficMonitor(_PluginBase):
     # 插件图标
     plugin_icon = "Speedtest.png"
     # 插件版本
-    plugin_version = "1.0.3"
+    plugin_version = "1.0.4"
     # 插件作者
     plugin_author = "Cxquang"
     # 作者主页
@@ -267,9 +276,12 @@ class MjjTrafficMonitor(_PluginBase):
             data = self._fetch_userinfo()
             dedicated_gb = data.get("dedicated_gb")
             if dedicated_gb is None:
+                self._dump_page(data)
+                extra = "；".join(data.get("traffic_context") or []) or "页面上没有任何容量文本"
                 raise RuntimeError(
                     "未能从用户信息页解析出「主机专用流量」，站点结构可能已调整"
                     f"（{data.get('page_brief') or '无页面摘要'}）"
+                    f"；页面容量文本：{extra}"
                 )
 
             below = dedicated_gb < self._threshold_gb
@@ -436,9 +448,9 @@ class MjjTrafficMonitor(_PluginBase):
         reason = self._extract_flash(resp.text) or self._extract_flash(html)
         if reason:
             raise RuntimeError(f"登录失败：{reason}")
-        if not session.cookies.get("sessionid"):
+        if not self._session_cookie_names(session):
             raise RuntimeError(
-                "登录失败：站点没有下发登录 Cookie（sessionid），"
+                "登录失败：站点没有下发登录 Cookie，"
                 "POST /mjj6/ 的 CSRF 校验未通过或被站点拦截"
                 f"（{self._page_brief(resp.text)}）"
             )
@@ -483,8 +495,21 @@ class MjjTrafficMonitor(_PluginBase):
             self.save_data("cookies", cookies)
 
     @staticmethod
+    def _session_cookie_names(session: requests.Session) -> List[str]:
+        """返回会话里的登录类 Cookie 名（不写死 sessionid）"""
+        names: List[str] = []
+        try:
+            for cookie in session.cookies:
+                name = getattr(cookie, "name", "") or ""
+                if name and any(hint in name.lower() for hint in SESSION_COOKIE_HINTS):
+                    names.append(name)
+        except TypeError:
+            return names
+        return names
+
+    @staticmethod
     def _is_logged_in(html: str) -> bool:
-        """页面没有登录表单、且能看到流量字段，即视为已登录"""
+        """判定是否已登录：没有登录表单，且能看到登录后的内容"""
         if not html:
             return False
         if any(marker in html for marker in LOGIN_FORM_MARKERS):
@@ -493,7 +518,10 @@ class MjjTrafficMonitor(_PluginBase):
             return False
         if "主机专用流量" in html:
             return True
-        # 站点改版后字段标签可能变化，命中两个以上流量字段也算登录成功
+        # 新版用户中心页把流量放进卡片，标题区可能不再出现字段名，
+        # 改看只有登录后才渲染的导航与版式特征。
+        if any(marker in html for marker in LOGGED_IN_MARKERS):
+            return True
         return sum(1 for name in SIZE_FIELDS if name in html) >= 2
 
     @staticmethod
@@ -523,7 +551,9 @@ class MjjTrafficMonitor(_PluginBase):
         values: Dict[str, str] = {}
         for name, _ in TRAFFIC_FIELDS:
             values[name] = self._extract_field(html, name, size_only=True) or ""
-        dedicated = values.get("主机专用流量") or ""
+        dedicated = values.get("主机专用流量") or self._extract_dedicated(html) or ""
+        if dedicated:
+            values["主机专用流量"] = dedicated
         return {
             "fields": {
                 display: (values.get(name) or "未获取")
@@ -533,6 +563,7 @@ class MjjTrafficMonitor(_PluginBase):
             "last_used": self._extract_field(html, "上次使用时间") or "",
             "dedicated_gb": self._to_gb(dedicated),
             "page_brief": self._page_brief(html),
+            "traffic_context": self._traffic_context(html),
         }
 
     @staticmethod
@@ -579,6 +610,45 @@ class MjjTrafficMonitor(_PluginBase):
             return value
         return cls._extract_metric(html, label, size_only=size_only)
 
+    @classmethod
+    def _extract_dedicated(cls, html: str) -> Optional[str]:
+        """兜底取「主机专用流量」：兼容新版页面的多种字段写法
+
+        依次尝试「主机专用流量」「主机流量」「专用流量」「剩余流量」；
+        其中「专用流量」会同时命中「隧道专用流量」，取到容量后还要排除
+        隧道字段（两者单位不同，值不会相同，仅作兜底顺序保证）。
+        """
+        if not html:
+            return None
+        for label in DEDICATED_LABELS:
+            value = cls._extract_field(html, label, size_only=True)
+            if value and re.fullmatch(SIZE_PATTERN, value):
+                if label == "专用流量":
+                    idx = html.find(label)
+                    if idx > 0 and "隧道" in html[max(0, idx - 6):idx]:
+                        continue
+                return value
+        return None
+
+    @staticmethod
+    def _traffic_context(html: str, limit: int = 6) -> List[str]:
+        """抓取页面里所有容量文本及其上下文，用于解析失败时定位真实结构"""
+        if not html:
+            return []
+        text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html, flags=re.S | re.I)
+        text = re.sub(r"<[^>]+>", " ", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        snippets: List[str] = []
+        for m in re.finditer(SIZE_PATTERN, text):
+            start = max(0, m.start() - 40)
+            end = min(len(text), m.end() + 20)
+            snippet = text[start:end].strip()
+            if snippet and snippet not in snippets:
+                snippets.append(snippet)
+            if len(snippets) >= limit:
+                break
+        return snippets
+
     @staticmethod
     def _extract_flash(html: str) -> Optional[str]:
         """提取站点提示条文字（Django messages），用于还原登录失败的真实原因"""
@@ -596,6 +666,18 @@ class MjjTrafficMonitor(_PluginBase):
                 if text:
                     return text[:200]
         return None
+
+    def _dump_page(self, data: Dict[str, Any]):
+        """把解析失败的页面摘要写进插件数据，方便用户在详情页/日志里回传"""
+        try:
+            self.save_data("last_page_debug", {
+                "time": datetime.now(CN_TZ).strftime(DATE_FMT),
+                "brief": data.get("page_brief") or "",
+                "traffic_context": data.get("traffic_context") or [],
+                "fields": data.get("fields") or {},
+            })
+        except Exception as e:  # 诊断信息写入失败不影响主流程
+            logger.error(f"MjjTrafficMonitor: 保存页面诊断信息失败 - {e}")
 
     @staticmethod
     def _page_brief(html: str) -> str:
