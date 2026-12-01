@@ -46,16 +46,20 @@ DAILY_REPORT_GRACE_MINUTES = 5
 # 是一次性配对的，带上旧值会让 Django 的 CSRF 校验失败，站点静默跳回首页
 SESSION_COOKIE_SKIP = {"csrftoken"}
 
-# 页面字段与展示名称（顺序即详情页展示顺序）
+# 页面字段：(内部键, 详情页展示名, 页面上可能出现的标签写法)
+# 站点 2025 版用户中心把标签改成了「主机专用」「隧道专用」「我评测他人」等，
+# 这里按「精确标签优先、宽泛标签兜底」的顺序列出，取值时依次尝试。
 TRAFFIC_FIELDS = [
-    ("主机专用流量", "主机专用流量"),
-    ("隧道专用流量", "隧道专用流量"),
-    ("通用流量", "通用流量"),
-    ("已评测", "已评测流量"),
-    ("被评测", "被评测流量"),
+    ("主机专用流量", "主机专用流量", ["主机专用流量", "主机专用", "专用流量", "剩余流量"]),
+    ("隧道专用流量", "隧道专用流量", ["隧道专用流量", "隧道专用", "隧道流量"]),
+    ("通用流量", "通用流量", ["通用流量"]),
+    ("已评测", "已评测流量", ["我评测他人", "已评测流量", "已评测"]),
+    ("被评测", "被评测流量", ["他人评测我", "被评测流量", "被评测"]),
 ]
 # 容量类字段（取值按 "10.0GB" 形态校验）
-SIZE_FIELDS = [name for name, _ in TRAFFIC_FIELDS]
+SIZE_FIELDS = [name for name, _, _ in TRAFFIC_FIELDS]
+# 页面上的全部标签写法，用于「取到下一个字段为止」的边界判断
+ALL_LABELS = [label for _, _, labels in TRAFFIC_FIELDS for label in labels]
 # 文本类字段（非容量）
 TEXT_FIELDS = ["服务状态", "上次使用时间"]
 # 登录页表单特征：页面上出现任一即视为未登录
@@ -65,8 +69,8 @@ LOGIN_FORM_MARKERS = ('id="id_username"', 'name="username"')
 LOGGED_IN_MARKERS = ("我的主机", "我的隧道", "流量记录", "快捷入口", "ws-metric")
 # 站点登录成功后下发的 Cookie（Django 默认 sessionid，改版后可能换名）
 SESSION_COOKIE_HINTS = ("sessionid", "session", "sid")
-# 「主机专用流量」字段在页面上的可能写法（新版页面可能只写「专用流量」）
-DEDICATED_LABELS = ("主机专用流量", "主机流量", "专用流量", "剩余流量")
+# 「主机专用流量」字段的兜底写法（精确标签都取不到时再试）
+DEDICATED_LABELS = ("主机专用流量", "主机专用", "专用流量", "剩余流量")
 # 容量文本：10.0GB / 800 MB / 0B / 1.5 TB
 SIZE_PATTERN = r"[0-9]+(?:\.[0-9]+)?\s*[KMGTP]?B"
 # 单位 -> GB 换算系数
@@ -88,7 +92,7 @@ class MjjTrafficMonitor(_PluginBase):
     # 插件图标
     plugin_icon = "Speedtest.png"
     # 插件版本
-    plugin_version = "1.0.4"
+    plugin_version = "1.0.5"
     # 插件作者
     plugin_author = "Cxquang"
     # 作者主页
@@ -549,15 +553,15 @@ class MjjTrafficMonitor(_PluginBase):
     def _parse_userinfo(self, html: str) -> Dict[str, Any]:
         """解析用户信息页中的流量字段"""
         values: Dict[str, str] = {}
-        for name, _ in TRAFFIC_FIELDS:
-            values[name] = self._extract_field(html, name, size_only=True) or ""
+        for name, _, labels in TRAFFIC_FIELDS:
+            values[name] = self._extract_by_labels(html, labels) or ""
         dedicated = values.get("主机专用流量") or self._extract_dedicated(html) or ""
         if dedicated:
             values["主机专用流量"] = dedicated
         return {
             "fields": {
                 display: (values.get(name) or "未获取")
-                for name, display in TRAFFIC_FIELDS
+                for name, display, _ in TRAFFIC_FIELDS
             },
             "service_status": self._extract_field(html, "服务状态") or "",
             "last_used": self._extract_field(html, "上次使用时间") or "",
@@ -583,7 +587,7 @@ class MjjTrafficMonitor(_PluginBase):
         """
         if not html:
             return None
-        labels = [name for name in SIZE_FIELDS + TEXT_FIELDS if name != label]
+        labels = [name for name in ALL_LABELS + TEXT_FIELDS if name != label]
         for m in re.finditer(re.escape(label), html):
             tail = html[m.end(): m.end() + 800]
             stops = [tail.find(other) for other in labels]
@@ -609,6 +613,15 @@ class MjjTrafficMonitor(_PluginBase):
         if value:
             return value
         return cls._extract_metric(html, label, size_only=size_only)
+
+    @classmethod
+    def _extract_by_labels(cls, html: str, labels: List[str]) -> Optional[str]:
+        """按「精确标签优先」的顺序依次尝试多个标签写法"""
+        for label in labels:
+            value = cls._extract_field(html, label, size_only=True)
+            if value and re.fullmatch(SIZE_PATTERN, value):
+                return value
+        return None
 
     @classmethod
     def _extract_dedicated(cls, html: str) -> Optional[str]:
