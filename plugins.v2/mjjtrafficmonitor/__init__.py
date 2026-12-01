@@ -7,9 +7,11 @@
 
 实现要点：
 1. 账号密码登录（GET 取 CSRF Token -> POST /mjj6/），登录态 Cookie 持久化，
-   失效后自动重新登录；
-2. 直接解析用户信息页 HTML（站点为服务端渲染，无独立 JSON 接口）：
-   ``<li>主机专用流量: <code>10.0GB</code></li>``；
+   失效后自动重新登录；登录前会清空并重建 Cookie，避免上一轮失效的
+   csrftoken 让 CSRF 校验失败后站点静默跳回首页；
+2. 直接解析用户信息页 HTML（站点为服务端渲染，无独立 JSON 接口），
+   兼容两种版式：旧版 ``<li>主机专用流量: <code>10.0GB</code></li>``，
+   以及新版 workspace 卡片（值不在 <code> 里，按「标签 + 最近文本」取值）；
 3. 两套定时任务：
    - 每日早报（默认每天 09:00）：无论流量是否充足都推送一次当前流量概况；
    - 周期监控（默认每小时）：低于阈值时提醒充值，余额回到阈值以上时发送恢复通知；
@@ -40,6 +42,9 @@ CN_TZ = timezone(timedelta(hours=8))
 DATE_FMT = "%Y-%m-%d %H:%M:%S"
 # 早报发出后短时间内不再重复推送低流量提醒（早报已包含不足提示）
 DAILY_REPORT_GRACE_MINUTES = 5
+# 恢复历史会话时要丢弃的 Cookie：csrftoken 与登录页表单里的 csrfmiddlewaretoken
+# 是一次性配对的，带上旧值会让 Django 的 CSRF 校验失败，站点静默跳回首页
+SESSION_COOKIE_SKIP = {"csrftoken"}
 
 # 页面字段与展示名称（顺序即详情页展示顺序）
 TRAFFIC_FIELDS = [
@@ -49,6 +54,12 @@ TRAFFIC_FIELDS = [
     ("已评测", "已评测流量"),
     ("被评测", "被评测流量"),
 ]
+# 容量类字段（取值按 "10.0GB" 形态校验）
+SIZE_FIELDS = [name for name, _ in TRAFFIC_FIELDS]
+# 文本类字段（非容量）
+TEXT_FIELDS = ["服务状态", "上次使用时间"]
+# 登录页表单特征：页面上出现任一即视为未登录
+LOGIN_FORM_MARKERS = ('id="id_username"', 'name="username"')
 # 单位 -> GB 换算系数
 SIZE_UNITS = {
     "B": 1 / 1024 ** 3,
@@ -68,7 +79,7 @@ class MjjTrafficMonitor(_PluginBase):
     # 插件图标
     plugin_icon = "Speedtest.png"
     # 插件版本
-    plugin_version = "1.0.2"
+    plugin_version = "1.0.3"
     # 插件作者
     plugin_author = "Cxquang"
     # 作者主页
@@ -256,7 +267,10 @@ class MjjTrafficMonitor(_PluginBase):
             data = self._fetch_userinfo()
             dedicated_gb = data.get("dedicated_gb")
             if dedicated_gb is None:
-                raise RuntimeError("未能从用户信息页解析出「主机专用流量」，站点结构可能已调整")
+                raise RuntimeError(
+                    "未能从用户信息页解析出「主机专用流量」，站点结构可能已调整"
+                    f"（{data.get('page_brief') or '无页面摘要'}）"
+                )
 
             below = dedicated_gb < self._threshold_gb
             state = self.get_data("alert_state") or {}
@@ -363,28 +377,45 @@ class MjjTrafficMonitor(_PluginBase):
             proxies = self._system_proxies()
             if proxies:
                 session.proxies = proxies
-        # 恢复上次保存的 Cookie（sessionid 等）
+        # 恢复上次保存的 Cookie（sessionid 等），但 csrftoken 必须丢弃：
+        # 它和登录页表单里的 csrfmiddlewaretoken 是一次性配对的，旧值会让
+        # POST /mjj6/ 的 CSRF 校验失败，站点不报错、直接跳回首页，
+        # 在插件里就表现为「账号密码正确却一直登录失败」。
         saved = self.get_data("cookies") or {}
         if isinstance(saved, dict):
             for name, value in saved.items():
-                if name and value:
-                    session.cookies.set(name, value, domain="share.cjy.me", path="/")
+                if not name or not value or name in SESSION_COOKIE_SKIP:
+                    continue
+                session.cookies.set(name, value, domain="share.cjy.me", path="/")
 
         html = self._request(session, "GET", USERINFO_URL).text
         if not self._is_logged_in(html):
             logger.info("MjjTrafficMonitor: 会话已失效，重新登录")
             html = self._login(session)
-        if not self._is_logged_in(html):
-            raise RuntimeError("登录后仍无法进入用户信息页，站点可能触发了人机验证")
+            if not self._is_logged_in(html):
+                raise RuntimeError(
+                    "登录后仍无法进入用户信息页，站点未返回流量字段"
+                    f"（{self._page_brief(html)}）"
+                )
         self._save_cookies(session)
         return session, html
 
     def _login(self, session: requests.Session) -> str:
         """账号密码登录，返回登录后的用户信息页 HTML"""
+        # 登录前清空 Cookie：上一次失败留下的 sessionid / csrftoken 会让
+        # 表单 token 与 Cookie 里的 secret 对不上，Django 判 CSRF 失败后
+        # 静默 302 回首页，插件只能看到一个「没有登录表单也没登录」的页面。
+        session.cookies.clear()
         page = self._request(session, "GET", USERINFO_URL)
         token = self._extract_csrf(page.text)
         if not token:
-            raise RuntimeError("登录页未找到 CSRF Token")
+            raise RuntimeError(
+                f"登录页未找到 CSRF Token（{self._page_brief(page.text)}）"
+            )
+        # 站点若只渲染表单、没下发 csrftoken Cookie（或被代理改写），
+        # 用表单 token 补一个，保证 Cookie 与表单成对；已有真值时不覆盖。
+        if not session.cookies.get("csrftoken"):
+            session.cookies.set("csrftoken", token, domain="share.cjy.me", path="/")
         resp = self._request(
             session, "POST", LOGIN_POST_URL,
             data={
@@ -393,15 +424,28 @@ class MjjTrafficMonitor(_PluginBase):
                 "password": self._password,
                 "next": "/users/userinfo/",
             },
-            headers={"Referer": USERINFO_URL},
+            headers={"Referer": USERINFO_URL, "Origin": BASE_URL},
         )
         if self._is_logged_in(resp.text):
             return resp.text
         # POST 未直接返回用户信息页时，再访问一次确认登录态
         html = self._request(session, "GET", USERINFO_URL).text
-        if not self._is_logged_in(html):
-            raise RuntimeError("登录失败：请检查账号密码，或站点触发了人机验证")
-        return html
+        if self._is_logged_in(html):
+            return html
+        # 把站点自己给出的原因带进错误消息（如「没有这个用户！」「密码错误」）
+        reason = self._extract_flash(resp.text) or self._extract_flash(html)
+        if reason:
+            raise RuntimeError(f"登录失败：{reason}")
+        if not session.cookies.get("sessionid"):
+            raise RuntimeError(
+                "登录失败：站点没有下发登录 Cookie（sessionid），"
+                "POST /mjj6/ 的 CSRF 校验未通过或被站点拦截"
+                f"（{self._page_brief(resp.text)}）"
+            )
+        raise RuntimeError(
+            "登录失败：账号已登录，但用户信息页没有流量字段，"
+            f"站点页面结构可能已调整（{self._page_brief(html)}）"
+        )
 
     def _system_proxies(self) -> Optional[Dict[str, str]]:
         """按开关读取 MP 系统代理（设置 → 网络 → 代理 IP:PORT）"""
@@ -440,13 +484,28 @@ class MjjTrafficMonitor(_PluginBase):
 
     @staticmethod
     def _is_logged_in(html: str) -> bool:
-        """用户信息页含流量字段且不含登录表单即视为已登录"""
-        return bool(html) and "主机专用流量" in html and 'id="id_username"' not in html
+        """页面没有登录表单、且能看到流量字段，即视为已登录"""
+        if not html:
+            return False
+        if any(marker in html for marker in LOGIN_FORM_MARKERS):
+            return False
+        if "没有这个用户" in html:
+            return False
+        if "主机专用流量" in html:
+            return True
+        # 站点改版后字段标签可能变化，命中两个以上流量字段也算登录成功
+        return sum(1 for name in SIZE_FIELDS if name in html) >= 2
 
     @staticmethod
     def _extract_csrf(html: str) -> Optional[str]:
-        m = re.search(r'name="csrfmiddlewaretoken"\s+value="([^"]+)"', html)
-        return m.group(1) if m else None
+        """提取表单里的 csrfmiddlewaretoken（不依赖属性顺序，单双引号都认）"""
+        for tag in re.findall(r"<input[^>]*>", html or "", re.I):
+            if "csrfmiddlewaretoken" not in tag:
+                continue
+            m = re.search(r"""(?:value)\s*=\s*["']([^"']+)["']""", tag, re.I)
+            if m:
+                return m.group(1)
+        return None
 
     @staticmethod
     def _request(session: requests.Session, method: str, url: str, **kwargs) -> requests.Response:
@@ -463,24 +522,94 @@ class MjjTrafficMonitor(_PluginBase):
         """解析用户信息页中的流量字段"""
         values: Dict[str, str] = {}
         for name, _ in TRAFFIC_FIELDS:
-            values[name] = self._extract_code(html, name) or ""
+            values[name] = self._extract_field(html, name, size_only=True) or ""
         dedicated = values.get("主机专用流量") or ""
         return {
             "fields": {
                 display: (values.get(name) or "未获取")
                 for name, display in TRAFFIC_FIELDS
             },
-            "service_status": self._extract_code(html, "服务状态") or "",
-            "last_used": self._extract_code(html, "上次使用时间") or "",
+            "service_status": self._extract_field(html, "服务状态") or "",
+            "last_used": self._extract_field(html, "上次使用时间") or "",
             "dedicated_gb": self._to_gb(dedicated),
+            "page_brief": self._page_brief(html),
         }
 
     @staticmethod
     def _extract_code(html: str, label: str) -> Optional[str]:
-        """提取 ``<li>标签: <code>值</code>`` 中的值"""
-        pattern = re.escape(label) + r"\s*[:：]\s*<code>\s*([^<]*?)\s*</code>"
+        """提取 ``<li>标签: <code>值</code>`` 中的值（站点旧版版式）"""
+        pattern = re.escape(label) + r"\s*[:：]?\s*<code[^>]*>\s*([^<]*?)\s*</code>"
         m = re.search(pattern, html, re.S)
         return m.group(1).strip() if m else None
+
+    @staticmethod
+    def _extract_metric(html: str, label: str, size_only: bool = False) -> Optional[str]:
+        """新版 workspace 卡片版式兜底：取标签之后最近的一段文本
+
+        站点 2024 起把用户页换成 KPI 卡片（ws-metrics / ws-metric-note），
+        值不再包在 <code> 里，只能按「标签 + 最近文本」容错取值；
+        取到下一个字段标签为止，避免串到相邻字段的值。
+        """
+        if not html:
+            return None
+        labels = [name for name in SIZE_FIELDS + TEXT_FIELDS if name != label]
+        for m in re.finditer(re.escape(label), html):
+            tail = html[m.end(): m.end() + 800]
+            stops = [tail.find(other) for other in labels]
+            stops = [pos for pos in stops if pos >= 0]
+            if stops:
+                tail = tail[:min(stops)]
+            text = re.sub(r"<[^>]+>", " ", tail)
+            text = re.sub(r"\s+", " ", text).strip().lstrip(":：")
+            if not text:
+                continue
+            if size_only:
+                found = re.search(r"([0-9]+(?:\.[0-9]+)?\s*[KMGTP]?B)\b", text)
+                if found:
+                    return re.sub(r"\s+", "", found.group(1))
+            elif len(text) <= 40:
+                return text
+        return None
+
+    @classmethod
+    def _extract_field(cls, html: str, label: str, size_only: bool = False) -> Optional[str]:
+        """先按旧版 <code> 结构取值，取不到再按新版卡片版式兜底"""
+        value = cls._extract_code(html, label)
+        if value:
+            return value
+        return cls._extract_metric(html, label, size_only=size_only)
+
+    @staticmethod
+    def _extract_flash(html: str) -> Optional[str]:
+        """提取站点提示条文字（Django messages），用于还原登录失败的真实原因"""
+        if not html:
+            return None
+        patterns = (
+            r'<ul[^>]*class="[^"]*ws-messages[^"]*"[^>]*>(.*?)</ul>',
+            r'<div[^>]*class="[^"]*message-body[^"]*"[^>]*>(.*?)</div>',
+            r'<div[^>]*class="[^"]*notification[^"]*"[^>]*>(.*?)</div>',
+        )
+        for pattern in patterns:
+            for block in re.findall(pattern, html, re.S | re.I):
+                text = re.sub(r"<[^>]+>", " ", block)
+                text = re.sub(r"\s+", " ", text).strip()
+                if text:
+                    return text[:200]
+        return None
+
+    @staticmethod
+    def _page_brief(html: str) -> str:
+        """页面摘要（标题 + 正文前 80 字），用于错误提示与日志定位"""
+        if not html:
+            return "响应为空"
+        title = re.search(r"<title[^>]*>(.*?)</title>", html, re.S | re.I)
+        text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html, flags=re.S | re.I)
+        text = re.sub(r"<[^>]+>", " ", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        name = re.sub(r"\s+", " ", title.group(1)).strip() if title else ""
+        if name:
+            return f"标题「{name}」，正文「{text[:80]}」"
+        return f"正文「{text[:80]}」"
 
     @staticmethod
     def _to_gb(value: str) -> Optional[float]:
