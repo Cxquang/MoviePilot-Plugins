@@ -62,6 +62,11 @@ SIZE_FIELDS = [name for name, _, _ in TRAFFIC_FIELDS]
 ALL_LABELS = [label for _, _, labels in TRAFFIC_FIELDS for label in labels]
 # 文本类字段（非容量）
 TEXT_FIELDS = ["服务状态", "上次使用时间"]
+# 魔力（站点通行券，用于兑换流量）：纯数值，不是容量单位
+MAGIC_FIELDS = [("魔力余额", "魔力余额", ["魔力余额", "魔力"])]
+MAGIC_PATTERN = r"[0-9]+(?:\.[0-9]+)?"
+# 取值时的边界标签：遇到下一个字段标签就停，避免串到相邻字段（「魔力记录」不是字段，也要停）
+BOUNDARY_LABELS = ALL_LABELS + TEXT_FIELDS + ["魔力余额", "魔力记录"]
 # 登录页表单特征：页面上出现任一即视为未登录
 LOGIN_FORM_MARKERS = ('id="id_username"', 'name="username"')
 # 登录后才有的导航/版式特征：出现任一即可判定已登录
@@ -88,11 +93,11 @@ class MjjTrafficMonitor(_PluginBase):
     # 插件名称
     plugin_name = "MJJ主机专用流量监控"
     # 插件描述
-    plugin_desc = "监控 MJJ 主机云评测平台（share.cjy.me）账号的主机专用流量余额：每天早上推送流量早报，并按周期检查，低于阈值时通过 MoviePilot 消息渠道提醒充值，余额恢复后发送恢复通知。"
+    plugin_desc = "监控 MJJ 主机云评测平台（share.cjy.me）账号的主机专用流量与魔力余额：每天早上推送流量早报（含魔力余额），并按周期检查，低于阈值时通过 MoviePilot 消息渠道提醒充值，余额恢复后发送恢复通知。"
     # 插件图标
     plugin_icon = "Speedtest.png"
     # 插件版本
-    plugin_version = "1.0.5"
+    plugin_version = "1.0.6"
     # 插件作者
     plugin_author = "Cxquang"
     # 作者主页
@@ -331,6 +336,8 @@ class MjjTrafficMonitor(_PluginBase):
                 "below": below,
                 "threshold_gb": self._threshold_gb,
                 "dedicated_gb": round(dedicated_gb, 3),
+                "magic": data.get("magic") or "",
+                "magic_value": data.get("magic_value"),
                 "fields": data.get("fields") or {},
                 "service_status": data.get("service_status") or "",
                 "last_used": data.get("last_used") or "",
@@ -558,6 +565,7 @@ class MjjTrafficMonitor(_PluginBase):
         dedicated = values.get("主机专用流量") or self._extract_dedicated(html) or ""
         if dedicated:
             values["主机专用流量"] = dedicated
+        magic = self._extract_magic(html) or ""
         return {
             "fields": {
                 display: (values.get(name) or "未获取")
@@ -566,6 +574,8 @@ class MjjTrafficMonitor(_PluginBase):
             "service_status": self._extract_field(html, "服务状态") or "",
             "last_used": self._extract_field(html, "上次使用时间") or "",
             "dedicated_gb": self._to_gb(dedicated),
+            "magic": magic,
+            "magic_value": self._to_number(magic),
             "page_brief": self._page_brief(html),
             "traffic_context": self._traffic_context(html),
         }
@@ -587,7 +597,7 @@ class MjjTrafficMonitor(_PluginBase):
         """
         if not html:
             return None
-        labels = [name for name in ALL_LABELS + TEXT_FIELDS if name != label]
+        labels = [name for name in BOUNDARY_LABELS if name != label]
         for m in re.finditer(re.escape(label), html):
             tail = html[m.end(): m.end() + 800]
             stops = [tail.find(other) for other in labels]
@@ -621,6 +631,24 @@ class MjjTrafficMonitor(_PluginBase):
             value = cls._extract_field(html, label, size_only=True)
             if value and re.fullmatch(SIZE_PATTERN, value):
                 return value
+        return None
+
+    @classmethod
+    def _extract_magic(cls, html: str) -> Optional[str]:
+        """提取「魔力余额」（站点通行券，用来兑换流量）
+
+        旧版页面把值包在 code 标签里，新版卡片只写「魔力余额 202.09」；
+        取到的文本里再抽纯数字，避免把后面的「魔力记录」等文字串进来。
+        """
+        if not html:
+            return None
+        for label in MAGIC_FIELDS[0][2]:
+            value = cls._extract_field(html, label)
+            if not value:
+                continue
+            found = re.search(MAGIC_PATTERN, value)
+            if found:
+                return found.group(0)
         return None
 
     @classmethod
@@ -707,6 +735,14 @@ class MjjTrafficMonitor(_PluginBase):
         return f"正文「{text[:80]}」"
 
     @staticmethod
+    def _to_number(value: str) -> Optional[float]:
+        """把 "202.09" 这类纯数字文本转成数值"""
+        if not value:
+            return None
+        m = re.match(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*$", value)
+        return float(m.group(1)) if m else None
+
+    @staticmethod
     def _to_gb(value: str) -> Optional[float]:
         """把 "10.0GB" / "0B" 等换算为 GB 数值"""
         if not value:
@@ -750,6 +786,7 @@ class MjjTrafficMonitor(_PluginBase):
             f"通用流量：{fields.get('通用流量', '未知')}",
             f"已评测流量：{fields.get('已评测流量', '未知')}",
             f"被评测流量：{fields.get('被评测流量', '未知')}",
+            f"魔力余额：{data.get('magic') or '未获取'}（通行券，可用于兑换流量）",
         ]
         if data.get("service_status"):
             lines.append(f"服务状态：{data['service_status']}")
@@ -935,13 +972,15 @@ class MjjTrafficMonitor(_PluginBase):
             ]},
         ]
 
-        detail_names = ["隧道专用流量", "通用流量", "已评测流量", "被评测流量"]
+        detail_names = ["隧道专用流量", "通用流量", "已评测流量", "被评测流量", "魔力余额"]
         detail_cols = []
         for name in detail_names:
             detail_cols.append({
                 "component": "VCol", "props": {"cols": 6, "md": 3},
                 "content": [{"component": "VStat", "props": {
-                    "name": name, "value": fields.get(name, "未获取"),
+                    "name": name,
+                    "value": (r.get("magic") or "未获取") if name == "魔力余额"
+                    else fields.get(name, "未获取"),
                 }}],
             })
         if detail_cols:
