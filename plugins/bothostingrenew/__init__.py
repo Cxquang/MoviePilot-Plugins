@@ -50,6 +50,7 @@ TURNSTILE_API = "https://challenges.cloudflare.com/turnstile/v0/api.js"
 
 # 浏览器参数
 BROWSERS_PATH = "/config/.playwright"   # 持久化到 config 卷，重建容器不用重复下载
+STORAGE_STATE_PATH = "/config/bothosting_state.json"  # 登录态持久化（cookie/localStorage），减少重复登录
 TURNSTILE_WAIT = 120                    # 等待 Turnstile token 上限（秒）
 BROWSER_TOTAL_TIMEOUT = 420             # 整个浏览器流程上限（秒），含弹窗就绪等待
 XVFB_DISPLAY = ":99"                    # 容器内有头模式使用的虚拟显示
@@ -248,7 +249,7 @@ class BotHostingRenew(_PluginBase):
     # 插件图标
     plugin_icon = "https://bot-hosting.net/favicon.ico"
     # 插件版本
-    plugin_version = "1.3.18"
+    plugin_version = "1.3.20"
     # 插件作者
     plugin_author = "Cxquang"
     # 作者主页
@@ -847,12 +848,15 @@ class BotHostingRenew(_PluginBase):
         def _worker():
             try:
                 if self._use_seleniumbase:
-                    sb_res = self.__sb_renew(session_token)
-                    if sb_res.get("fallback"):
-                        logger.info(f"[BotHosting] SeleniumBase 不可用（{sb_res.get('error')}），回退到 Playwright")
+                    if BotHostingRenew.__shm_too_small():
+                        logger.info("[BotHosting] 容器 /dev/shm 小于 128MB，SeleniumBase 易卡死，自动改用 Playwright")
                     else:
-                        outcome.update(sb_res)
-                        return
+                        sb_res = self.__sb_renew(session_token)
+                        if sb_res.get("fallback"):
+                            logger.info(f"[BotHosting] SeleniumBase 不可用（{sb_res.get('error')}），回退到 Playwright")
+                        else:
+                            outcome.update(sb_res)
+                            return
                 outcome.update(self.__browser_renew(session_token))
             except Exception as e:
                 logger.error(f"[BotHosting] 浏览器续期异常: {e}\n{traceback.format_exc()}")
@@ -868,6 +872,15 @@ class BotHostingRenew(_PluginBase):
         return outcome or {"ok": False, "error": "浏览器续期未返回结果"}
 
     # ---------------------- SeleniumBase 模式（对齐 eooce 参考实现） ----------------------
+
+    @staticmethod
+    def __shm_too_small() -> bool:
+        """容器 /dev/shm 过小时（如默认 64MB），SeleniumBase 易卡死或崩溃"""
+        try:
+            st = os.statvfs("/dev/shm")
+            return st.f_frsize * st.f_blocks < 128 * 1024 * 1024
+        except Exception:
+            return False
 
     def __sb_renew(self, session_token: str) -> dict:
         """使用 SeleniumBase (uc=True) 执行续期，对 Cloudflare 绕过能力更强。
@@ -1271,22 +1284,42 @@ class BotHostingRenew(_PluginBase):
                 )
                 log(f"Chromium 版本: {chromium_ver}, UA: Chrome/{chromium_ver}")
 
-                context = browser.new_context(
-                    user_agent=ua,
-                    locale="en-US",
-                    timezone_id="America/Los_Angeles",  # 美国时区，和 Cloudflare 常用测试节点一致
-                    viewport={"width": 1366, "height": 768},  # inner size，outer 在 STEALTH_JS 里伪装成 1382x800
-                    screen={"width": 1920, "height": 1080},
-                    ignore_https_errors=True,
-                    extra_http_headers={
+                ctx_kwargs: Dict[str, Any] = {
+                    "user_agent": ua,
+                    "locale": "en-US",
+                    "timezone_id": "Asia/Shanghai",  # 与家宽出口地理位置一致，避免时区/IP 错配被风控
+                    "viewport": {"width": 1366, "height": 768},  # inner size，outer 在 STEALTH_JS 里伪装成 1382x800
+                    "screen": {"width": 1920, "height": 1080},
+                    "ignore_https_errors": True,
+                    "extra_http_headers": {
                         "Accept-Language": "en-US,en;q=0.9",
                         "sec-ch-ua": f'"Not.A/Brand";v="8", "Chromium";v="{chromium_ver.split(".")[0]}", "Google Chrome";v="{chromium_ver.split(".")[0]}"',
                         "sec-ch-ua-mobile": "?0",
                         "sec-ch-ua-platform": '"Windows"',
                     },
-                    permissions=["notifications"],
-                    geolocation={"latitude": 34.0522, "longitude": -118.2437},  # LA
-                )
+                    "permissions": ["notifications"],
+                }
+                context = None
+                loaded_state = False
+                if os.path.exists(STORAGE_STATE_PATH):
+                    try:
+                        context = browser.new_context(storage_state=STORAGE_STATE_PATH, **ctx_kwargs)
+                        loaded_state = True
+                        log(f"加载持久化登录态: {STORAGE_STATE_PATH}")
+                    except Exception as e:
+                        log(f"持久化登录态不可用（忽略）: {e}")
+                        context = None
+                if context is None:
+                    context = browser.new_context(**ctx_kwargs)
+
+                def save_state():
+                    """把登录后的 Cookie/localStorage 落盘，下次优先复用，减少登录与风控触发"""
+                    try:
+                        context.storage_state(path=STORAGE_STATE_PATH)
+                        log("已保存持久化登录态")
+                    except Exception as e:
+                        logger.debug(f"[BotHosting] 保存 storage_state 失败: {e}")
+
                 # 去掉自动化特征（Cloudflare 会检测 webdriver/headless 指纹）
                 context.add_init_script(STEALTH_JS)
                 page = context.new_page()
@@ -1295,7 +1328,21 @@ class BotHostingRenew(_PluginBase):
 
                 # 登录策略：session_token 优先（免登录页 Turnstile），被重定向到
                 # /login 或没有 token 时才走账号密码登录（登录页也带 Turnstile）
-                if session_token:
+                if loaded_state:
+                    # 持久化登录态里的 session_token 往往比配置里的新，先同步回来，
+                    # 避免再用配置里的旧 token 覆盖掉新 Cookie
+                    try:
+                        for c in context.cookies():
+                            value = c.get("value")
+                            if c.get("name") == "session_token" and value and value != self._session_token:
+                                self._session_token = value
+                                self.__save_config()
+                                log("已从持久化登录态同步 session_token")
+                                break
+                    except Exception:
+                        pass
+                    session_token = self._session_token
+                if session_token and not loaded_state:
                     log("注入 session_token Cookie...")
                     context.add_cookies([
                         {"name": "session_token", "value": session_token, "url": f"{BASE_URL}/"},
@@ -1306,10 +1353,16 @@ class BotHostingRenew(_PluginBase):
                     if self._email and self._password:
                         log("token 失效或缺失，改用账号密码登录...")
                         ok_login = False
-                        try:
-                            ok_login = self.__login_with_password(page, log)
-                        except Exception as e:
-                            log(f"账号密码登录异常: {e}")
+                        for login_attempt in (1, 2):
+                            try:
+                                ok_login = self.__login_with_password(page, log)
+                            except Exception as e:
+                                log(f"账号密码登录异常（第 {login_attempt} 次）: {e}")
+                            if ok_login:
+                                break
+                            if login_attempt == 1:
+                                log("登录失败，重新打开登录页再试一次...")
+                                page.wait_for_timeout(random.randint(3000, 5000))
                         if ok_login:
                             # 同步登录后最新的 session_token，供后续查询与核对使用
                             try:
@@ -1326,6 +1379,7 @@ class BotHostingRenew(_PluginBase):
                             if not self.__goto_billings(page, log):
                                 return {"ok": False, "need_relogin": True,
                                         "error": "账号密码登录后仍无法进入账单页"}
+                            save_state()
                         else:
                             return {"ok": False, "need_relogin": True,
                                     "error": "账号密码登录失败（登录页 Turnstile 未通过或账号密码错误）",
@@ -1551,7 +1605,11 @@ class BotHostingRenew(_PluginBase):
                 log("续期请求已提交，刷新账单页确认新到期时间...")
                 page.wait_for_timeout(1500)
                 try:
-                    page.reload(wait_until="domcontentloaded", timeout=60000)
+                    page.reload(wait_until="commit", timeout=45000)
+                    try:
+                        page.wait_for_load_state("domcontentloaded", timeout=20000)
+                    except Exception:
+                        pass
                     page.wait_for_timeout(1500)
                 except Exception as e:
                     log(f"刷新账单页失败（忽略）: {e}")
@@ -1564,6 +1622,7 @@ class BotHostingRenew(_PluginBase):
                                      "（按钮长期 disabled，请求没有真正发出）",
                             "diagnostics": self.__turnstile_snapshot(page),
                             "logs": logs[-10:]}
+                save_state()
                 return {"ok": True, "expiry": new_expiry, "logs": logs[-10:]}
         except Exception as e:
             logger.error(f"[BotHosting] 浏览器流程失败: {e}\n{traceback.format_exc()}")
@@ -1715,7 +1774,12 @@ class BotHostingRenew(_PluginBase):
         for attempt in (1, 2):
             try:
                 log(f"打开账单页: {BILLINGS_URL}（第 {attempt} 次）")
-                page.goto(BILLINGS_URL, wait_until="domcontentloaded", timeout=60000)
+                # 先用 commit 拿到导航结果，再容忍性等 DOM 就绪，避免整页资源/挑战阻塞判定
+                page.goto(BILLINGS_URL, wait_until="commit", timeout=45000)
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=20000)
+                except Exception:
+                    log("domcontentloaded 20s 未完成（继续按当前页面判定）")
                 page.wait_for_timeout(1500)
                 log(f"当前地址: {page.url}")
             except Exception as e:
@@ -1737,7 +1801,11 @@ class BotHostingRenew(_PluginBase):
         """账号密码登录（对齐 eooce 流程：Continue -> 填邮箱密码 -> Turnstile -> 提交）"""
         log("使用账号密码登录...")
         try:
-            page.goto(f"{BASE_URL}/login", wait_until="domcontentloaded", timeout=60000)
+            page.goto(f"{BASE_URL}/login", wait_until="commit", timeout=45000)
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=20000)
+            except Exception:
+                log("登录页 domcontentloaded 20s 未完成（继续等待表单元素）")
         except Exception as e:
             log(f"登录页打开失败: {e}")
             return False
@@ -1756,11 +1824,36 @@ class BotHostingRenew(_PluginBase):
         log("填写邮箱/密码...")
         page.fill('input[type="email"]', self._email)
         page.wait_for_timeout(1000)
+        # 兼容两步登录：填邮箱后若密码框未出现，点一次继续
+        try:
+            if not page.locator('input[type="password"]').first.is_visible():
+                page.locator('button[type="submit"]').first.click()
+                page.wait_for_selector('input[type="password"]', timeout=10000)
+        except Exception:
+            pass
         page.fill('input[type="password"]', self._password)
         page.wait_for_timeout(4000)  # eooce 在填完密码后等待 3 秒再处理 Turnstile
-        token = self.__wait_turnstile(page, log)
-        if not token:
-            log("登录页 Turnstile 未通过，仍尝试提交")
+        # 登录页 Turnstile 是懒加载的：先确认组件是否出现，出现才等 token
+        widget_present = False
+        wd = time.time() + 12
+        while time.time() < wd:
+            try:
+                widget_present = bool(page.evaluate("""() => !!(document.querySelector('input[name="cf-turnstile-response"]')
+                    || document.querySelector('iframe[src*="challenges.cloudflare.com"]')
+                    || document.querySelector('.cf-turnstile'))"""))
+            except Exception:
+                widget_present = False
+            if widget_present:
+                break
+            page.wait_for_timeout(500)
+        if widget_present:
+            token = self.__wait_turnstile(page, log)
+            if not token:
+                log("登录页 Turnstile 组件存在但未拿到 token，本轮不提交")
+                return False
+            log(f"Turnstile 已通过（token 长度 {len(token)}），提交登录")
+        else:
+            log("登录页未检测到 Turnstile 组件，直接提交")
         page.locator('button[type="submit"]').first.click()
         page.wait_for_timeout(8000)
         cur = page.url or ""
@@ -2210,7 +2303,36 @@ class BotHostingRenew(_PluginBase):
             except Exception as e:
                 logger.debug(f"[BotHosting] xdotool 点击 Turnstile 失败: {e}")
 
-        # 2. 有坐标时：带随机轨迹的 Playwright 鼠标点击
+        # 2. 有坐标时：CDP 真实输入事件（比 Playwright 合成事件更接近真人操作）
+        if coords:
+            cdp_sess = None
+            try:
+                cx, cy = int(coords["cx"]), int(coords["cy"])
+                cdp_sess = page.context.new_cdp_session(page)
+                cdp_sess.send("Input.dispatchMouseEvent", {
+                    "type": "mouseMoved", "x": cx, "y": cy, "button": "none", "buttons": 0,
+                })
+                page.wait_for_timeout(random.randint(120, 260))
+                cdp_sess.send("Input.dispatchMouseEvent", {
+                    "type": "mousePressed", "x": cx, "y": cy,
+                    "button": "left", "clickCount": 1, "buttons": 1,
+                })
+                page.wait_for_timeout(random.randint(60, 140))
+                cdp_sess.send("Input.dispatchMouseEvent", {
+                    "type": "mouseReleased", "x": cx, "y": cy,
+                    "button": "left", "clickCount": 1, "buttons": 0,
+                })
+                return True
+            except Exception as e:
+                logger.debug(f"[BotHosting] CDP 点击 Turnstile 失败: {e}")
+            finally:
+                if cdp_sess:
+                    try:
+                        cdp_sess.detach()
+                    except Exception:
+                        pass
+
+        # 3. 有坐标时：带随机轨迹的 Playwright 鼠标点击
         if coords:
             try:
                 cx, cy = int(coords["cx"]), int(coords["cy"])
@@ -2226,7 +2348,7 @@ class BotHostingRenew(_PluginBase):
             except Exception as e:
                 logger.debug(f"[BotHosting] Playwright 坐标点击 Turnstile 失败: {e}")
 
-        # 3. iframe 内 checkbox 常规点击
+        # 4. iframe 内 checkbox 常规点击
         try:
             frame = page.frame_locator(TURNSTILE_FRAME_SELECTOR)
             for sel in ('input[type="checkbox"]', "#checkbox", 'label[for="checkbox"]'):
