@@ -226,6 +226,192 @@ TURNSTILE_COORDS_JS = """
 }
 """
 
+# ---------------------- 以下逻辑对齐 eooce/Auto-Renew-Bothosting 最新实现 ----------------------
+# 拦截广告/统计域名：减少外链连接占用，避免拖慢 Turnstile 等关键资源
+TRACKER_URL_RE = re.compile(
+    r"(analytics\.google\.com|google-analytics\.com|googletagmanager\.com|"
+    r"googlesyndication\.com|googleadservices\.com|doubleclick\.net|adservice\.google\.com)"
+)
+
+# 通用弹窗查找（登录页无弹窗时返回 null；续期弹窗按文本/样式识别）
+DIALOG_HELPERS_JS = """
+function __shown(el) {
+    if (!el) return false;
+    var r = el.getBoundingClientRect();
+    if (r.width < 8 && r.height < 8) return false;
+    var st = window.getComputedStyle(el);
+    if (!st) return false;
+    return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+}
+function __findDialog() {
+    var list = document.querySelectorAll('[role="dialog"], dialog[open], .modal.show, .modal.in');
+    var first = null;
+    for (var i = 0; i < list.length; i++) {
+        if (!__shown(list[i])) continue;
+        if (/renew/i.test(list[i].innerText || '')) return list[i];
+        if (!first) first = list[i];
+    }
+    if (first) return first;
+    var all = document.querySelectorAll('div');
+    var best = null;
+    for (var j = 0; j < all.length; j++) {
+        var st = window.getComputedStyle(all[j]);
+        if (!st) continue;
+        if (st.position !== 'fixed' || parseInt(st.zIndex || '0', 10) <= 100) continue;
+        var r = all[j].getBoundingClientRect();
+        if (r.width < 250 || r.height < 150 || !__shown(all[j])) continue;
+        if (/renew/i.test(all[j].innerText || '')) return all[j];
+        if (!best) best = all[j];
+    }
+    return best;
+}
+"""
+
+# Turnstile token：优先读取当前可见弹窗内的隐藏域
+TURNSTILE_TOKEN_BODY_JS = DIALOG_HELPERS_JS + """
+var dlg = __findDialog();
+var el = dlg ? dlg.querySelector('input[name="cf-turnstile-response"]') : null;
+if (!el) el = document.querySelector('input[name="cf-turnstile-response"]');
+if (el && el.value) return el.value;
+try { if (window.turnstile && window.turnstile.getResponse) {
+        var t = window.turnstile.getResponse(); if (t) return t; } } catch (e) {}
+return '';
+"""
+
+TURNSTILE_EXISTS_BODY_JS = DIALOG_HELPERS_JS + """
+function __hasTs(root) {
+    if (!root) return false;
+    return root.querySelector(
+        'input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile'
+    ) !== null;
+}
+var dlg = __findDialog();
+if (dlg && __hasTs(dlg)) return true;
+return __hasTs(document);
+"""
+
+# 定位 Turnstile 复选框（带滚动入视口 + 弹窗作用域），返回视口坐标
+TS_COORDS_DIALOG_JS = DIALOG_HELPERS_JS + """
+function findWidget(root) {
+    if (!root) return null;
+    var els = root.querySelectorAll(
+        'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [id*="cf-chl"]');
+    for (var i = 0; i < els.length; i++) {
+        var r = els[i].getBoundingClientRect();
+        if (r.width > 50 && r.height > 20) return els[i];
+    }
+    var all = root.querySelectorAll('*');
+    for (var j = 0; j < all.length; j++) {
+        if (all[j].shadowRoot) {
+            var f = findWidget(all[j].shadowRoot);
+            if (f) return f;
+        }
+    }
+    return null;
+}
+function boxFromTokenInput(root) {
+    if (!root) return null;
+    var el = root.querySelector('input[name="cf-turnstile-response"]');
+    var cur = el ? el.parentElement : null;
+    for (var k = 0; k < 6 && cur; k++) {
+        var r = cur.getBoundingClientRect();
+        if (r.width > 100 && r.width < 600 && r.height > 30 && r.height < 140) return cur;
+        cur = cur.parentElement;
+    }
+    return null;
+}
+var dlg = __findDialog();
+var hit = findWidget(dlg) || boxFromTokenInput(dlg);
+if (!hit) hit = findWidget(document) || boxFromTokenInput(document);
+if (!hit) return null;
+var hr = hit.getBoundingClientRect();
+if (hr.y < 0 || hr.y + hr.height > window.innerHeight) {
+    try { hit.scrollIntoView({block: "center"}); } catch (e) {}
+    hr = hit.getBoundingClientRect();
+}
+return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2)};
+"""
+
+# 现场状态快照（对齐参考项目 TURNSTILE_STATE_JS）
+TURNSTILE_STATE_JS = """
+() => {
+    function findWidget(root) {
+        var els = root.querySelectorAll(
+            'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [id*="cf-chl"]');
+        for (var i = 0; i < els.length; i++) {
+            var r = els[i].getBoundingClientRect();
+            if (r.width > 50 && r.height > 20) return els[i];
+        }
+        var all = root.querySelectorAll('*');
+        for (var j = 0; j < all.length; j++) {
+            if (all[j].shadowRoot) {
+                var f = findWidget(all[j].shadowRoot);
+                if (f) return f;
+            }
+        }
+        return null;
+    }
+    var w = findWidget(document);
+    var ifr = null;
+    if (w && w.tagName === 'IFRAME') {
+        var wr = w.getBoundingClientRect();
+        ifr = {x: Math.round(wr.x), y: Math.round(wr.y), w: Math.round(wr.width), h: Math.round(wr.height)};
+    }
+    var inp = document.querySelector('input[name="cf-turnstile-response"]');
+    var tok = '';
+    try { if (window.turnstile && window.turnstile.getResponse) tok = window.turnstile.getResponse() || ''; } catch (e) {}
+    if (!tok && inp) tok = inp.value || '';
+    var wrapRect = null;
+    if (inp && inp.parentElement) {
+        var rr = inp.parentElement.getBoundingClientRect();
+        wrapRect = {x: Math.round(rr.x), y: Math.round(rr.y), w: Math.round(rr.width), h: Math.round(rr.height)};
+    }
+    var env = {};
+    try {
+        env.tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        env.wd = navigator.webdriver;
+        env.lang = navigator.language;
+        env.focus = document.hasFocus();
+        env.vis = document.visibilityState;
+    } catch (e) {}
+    return {iframe: ifr, present: !!inp, wrapRect: wrapRect,
+            token: tok.length, ts: typeof window.turnstile, env: env,
+            win: [window.screenX, window.screenY, window.outerHeight, window.innerHeight]};
+}
+"""
+
+# 广告插页检测/关闭（google_vignette）
+AD_VIGNETTE_FIND_JS = """
+function findCloseBtn() {
+    var best = null, bestArea = 1e12;
+    var els = document.querySelectorAll('div, span, button, a, [role="button"]');
+    for (var i = 0; i < els.length; i++) {
+        var e = els[i];
+        if ((e.textContent || '').trim() === 'Close') {
+            var r = e.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && r.top < 120) {
+                var area = r.width * r.height;
+                if (area < bestArea) { bestArea = area; best = e; }
+            }
+        }
+    }
+    return best;
+}
+"""
+AD_VIGNETTE_DETECT_BODY_JS = AD_VIGNETTE_FIND_JS + """
+var href = location.href || '';
+if (href.indexOf('google_vignette') >= 0) return true;
+return findCloseBtn() !== null;
+"""
+AD_VIGNETTE_CLOSE_BODY_JS = AD_VIGNETTE_FIND_JS + """
+var btn = findCloseBtn();
+if (btn) { btn.click(); return true; }
+return false;
+"""
+
+# 预下载的 Turnstile api.js 缓存
+_TS_API_CACHE = ""
+
 # GitHub Actions 备用方案
 GITHUB_API = "https://api.github.com"
 RENEW_WINDOW_HOURS = 24                 # 到期前多久内允许续期
@@ -240,16 +426,20 @@ NOTIFY_ALWAYS = "always"     # 每次执行都通知
 NOTIFY_FAILURE = "failure"   # 仅失败/异常时通知
 NOTIFY_OFF = "off"           # 关闭通知
 
+# 登录方式优先级
+LOGIN_PRIORITY_PASSWORD = "password"  # 账号密码优先（默认）
+LOGIN_PRIORITY_DISCORD = "discord"    # Discord Token 优先
+
 
 class BotHostingRenew(_PluginBase):
     # 插件名称
     plugin_name = "Bot-Hosting自动续期"
     # 插件描述
-    plugin_desc = "Bot-Hosting.net 免费套餐自动续期（4天一期）：可选先插件浏览器续期、失败转 Action / 直接走 Action / 仅插件续期，token 优先、账号密码兜底登录；可选 SeleniumBase uc 模式绕过 Cloudflare"
+    plugin_desc = "Bot-Hosting.net 免费套餐自动续期（4天一期）：可选先插件浏览器续期、失败转 Action / 直接走 Action / 仅插件续期；对齐 eooce 原项目模拟登录与 Turnstile 处理（预注入 api.js、CDP 穿透定位、xdotool 真实点击、25~30 秒点击节奏、广告插页处理）；登录方式优先级可选账号密码 / Discord Token"
     # 插件图标
     plugin_icon = "https://bot-hosting.net/favicon.ico"
     # 插件版本
-    plugin_version = "1.3.20"
+    plugin_version = "1.4.0"
     # 插件作者
     plugin_author = "Cxquang"
     # 作者主页
@@ -278,6 +468,7 @@ class BotHostingRenew(_PluginBase):
     _gh_ref = "main"
     _onlyonce = False
     _use_seleniumbase = False
+    _login_priority = LOGIN_PRIORITY_PASSWORD
     # 运行状态
     _last_result = None
     _xvfb_active = False
@@ -300,6 +491,7 @@ class BotHostingRenew(_PluginBase):
             self._gh_ref = (config.get("gh_ref") or "main").strip()
             self._onlyonce = config.get("onlyonce") or False
             self._use_seleniumbase = config.get("use_seleniumbase") or False
+            self._login_priority = config.get("login_priority") or LOGIN_PRIORITY_PASSWORD
             # 立即执行一次：开启并保存后触发，执行完自动关闭
             if self._onlyonce:
                 self._onlyonce = False
@@ -329,6 +521,7 @@ class BotHostingRenew(_PluginBase):
             "gh_ref": self._gh_ref,
             "onlyonce": onlyonce,
             "use_seleniumbase": self._use_seleniumbase,
+            "login_priority": self._login_priority,
         })
 
     def get_state(self) -> bool:
@@ -441,45 +634,66 @@ class BotHostingRenew(_PluginBase):
             status = {"need_relogin": False, "expiry": None, "opens_at": None,
                       "tier": None, "status": None}
         if status.get("need_relogin"):
-            if use_password:
-                # 有账号密码，交给浏览器重新登录，不走 Discord
-                logger.info("session_token 失效，改用账号密码登录")
-                status = {"need_relogin": False, "expiry": None, "opens_at": None,
-                          "tier": None, "status": None}
-            else:
-                # session_token 失效，尝试 Discord OAuth 换新
-                if not self._discord_token:
-                    return {
-                        "success": False,
-                        "title": "登录失败",
-                        "detail": "session_token 已失效，且未配置 Discord Token，无法自动恢复。\n"
-                                  "请重新从浏览器提取 session_token 并更新插件配置。",
-                        "expiry": status.get("expiry") or "",
-                        "time": self.__now_str(),
-                    }
+            order = ([LOGIN_PRIORITY_DISCORD, LOGIN_PRIORITY_PASSWORD]
+                     if self._login_priority == LOGIN_PRIORITY_DISCORD
+                     else [LOGIN_PRIORITY_PASSWORD, LOGIN_PRIORITY_DISCORD])
+            methods = []
+            for m in order:
+                if m == LOGIN_PRIORITY_PASSWORD and self._email and self._password:
+                    methods.append(m)
+                if m == LOGIN_PRIORITY_DISCORD and self._discord_token:
+                    methods.append(m)
+            if not methods:
+                return {
+                    "success": False,
+                    "title": "登录失败",
+                    "detail": "session_token 已失效，且未配置账号密码或 Discord Token，无法自动恢复。\n"
+                              "请重新从浏览器提取 session_token 并更新插件配置。",
+                    "expiry": status.get("expiry") or "",
+                    "time": self.__now_str(),
+                }
+            resolved = False
+            last_err = ""
+            for m in methods:
+                if m == LOGIN_PRIORITY_PASSWORD:
+                    # 账号密码交给浏览器重新登录（走参考项目同款登录流程）
+                    logger.info("session_token 失效，改用账号密码登录")
+                    status = {"need_relogin": False, "expiry": None, "opens_at": None,
+                              "tier": None, "status": None}
+                    login_method = "Session Token → 账号密码" if session_token else "账号密码"
+                    resolved = True
+                    break
+                # Discord OAuth 纯 HTTP 换新（不经过登录页 Turnstile）
                 logger.info("session_token 失效，尝试 Discord OAuth 登录换新")
                 new_token = self.__discord_login()
                 if not new_token:
-                    return {
-                        "success": False,
-                        "title": "登录失败",
-                        "detail": "session_token 已失效，Discord OAuth 自动登录也失败。\n"
-                                  "请检查 Discord Token 是否有效（客户端退出登录会使令牌失效）。",
-                        "time": self.__now_str(),
-                    }
-                # 保存新 token（自动续命，下次直接用）
+                    last_err = ("Discord OAuth 自动登录失败，请检查 Discord Token 是否有效"
+                                "（客户端退出登录会使令牌失效）")
+                    continue
                 self._session_token = new_token
                 self.__save_config()
+                # 清掉旧持久化登录态，避免其中的旧 session_token 覆盖刚换到的新 token
+                try:
+                    if os.path.exists(STORAGE_STATE_PATH):
+                        os.remove(STORAGE_STATE_PATH)
+                except Exception:
+                    pass
                 logger.info("Discord OAuth 登录成功，session_token 已自动更新")
                 login_method = "Discord Token"
                 status = self.__query_status(new_token)
                 if status.get("need_relogin"):
-                    return {
-                        "success": False,
-                        "title": "登录失败",
-                        "detail": "Discord OAuth 登录后仍无法访问账单页，账号可能被风控或封禁。",
-                        "time": self.__now_str(),
-                    }
+                    last_err = "Discord OAuth 登录后仍无法访问账单页，账号可能被风控或封禁。"
+                    continue
+                resolved = True
+                break
+            if not resolved:
+                return {
+                    "success": False,
+                    "title": "登录失败",
+                    "detail": last_err or "所有登录方式均失败。",
+                    "expiry": status.get("expiry") or "",
+                    "time": self.__now_str(),
+                }
 
         expiry = status.get("expiry") or "（未获取到）"
         opens_at = status.get("opens_at")
@@ -573,8 +787,8 @@ class BotHostingRenew(_PluginBase):
                 "time": self.__now_str(),
             }
 
-        # 5. 浏览器模拟续期（账号密码优先，其次 session_token）
-        renew_res = self.__do_renew(session_token)
+        # 5. 浏览器模拟续期（使用最新刷新后的 session_token）
+        renew_res = self.__do_renew(self._session_token or session_token)
         if renew_res.get("ok"):
             browser_name = "SeleniumBase uc 模式" if self._use_seleniumbase else "Playwright"
             msg = renew_res.get("detail") or ""
@@ -848,15 +1062,12 @@ class BotHostingRenew(_PluginBase):
         def _worker():
             try:
                 if self._use_seleniumbase:
-                    if BotHostingRenew.__shm_too_small():
-                        logger.info("[BotHosting] 容器 /dev/shm 小于 128MB，SeleniumBase 易卡死，自动改用 Playwright")
+                    sb_res = self.__sb_renew(session_token)
+                    if sb_res.get("fallback"):
+                        logger.info(f"[BotHosting] SeleniumBase 不可用/异常（{sb_res.get('error')}），回退到 Playwright")
                     else:
-                        sb_res = self.__sb_renew(session_token)
-                        if sb_res.get("fallback"):
-                            logger.info(f"[BotHosting] SeleniumBase 不可用（{sb_res.get('error')}），回退到 Playwright")
-                        else:
-                            outcome.update(sb_res)
-                            return
+                        outcome.update(sb_res)
+                        return
                 outcome.update(self.__browser_renew(session_token))
             except Exception as e:
                 logger.error(f"[BotHosting] 浏览器续期异常: {e}\n{traceback.format_exc()}")
@@ -1007,6 +1218,13 @@ class BotHostingRenew(_PluginBase):
             except Exception:
                 pass
             try:
+                if hasattr(sb, "cdp") and hasattr(sb.cdp, "solve_captcha"):
+                    sb.cdp.solve_captcha()
+                    log("调用 sb.cdp.solve_captcha 兜底")
+                    return True
+            except Exception as e:
+                log(f"solve_captcha 失败: {e}")
+            try:
                 if hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
                     sb.cdp.click_captcha()
                     log("调用 sb.cdp.click_captcha 兜底")
@@ -1015,7 +1233,7 @@ class BotHostingRenew(_PluginBase):
                 log(f"click_captcha 失败: {e}")
             return False
 
-        def sb_wait_turnstile(sb, timeout: int = 60, first_wait: int = 8) -> bool:
+        def sb_wait_turnstile(sb, timeout: int = 120, first_wait: int = 8) -> bool:
             deadline = time.time() + timeout
             next_click = time.time() + first_wait
             clicks = 0
@@ -1026,7 +1244,8 @@ class BotHostingRenew(_PluginBase):
                     clicks += 1
                     log(f"第 {clicks} 次点击 Turnstile...")
                     sb_click_turnstile(sb)
-                    next_click = time.time() + 10 + random.uniform(0, 3)
+                    # 对齐参考项目：25 秒基础间隔 + 0~5 秒抖动，避免连点打断验证
+                    next_click = time.time() + 25 + random.uniform(0, 5)
                 time.sleep(2)
             return bool(sb_token(sb))
 
@@ -1112,38 +1331,70 @@ class BotHostingRenew(_PluginBase):
 
             headless = not self._xvfb_active
             log(f"启动 SeleniumBase uc 模式{env_note}（headless={headless}）...")
-            with SB(uc=True, headless=headless, locale_code="en-US") as sb:
+            # --disable-dev-shm-usage：容器 /dev/shm 常仅 64MB，不加此参数 Chrome 渲染进程会卡死
+            with SB(uc=True, headless=headless, locale_code="en-US",
+                    chromium_arg="--disable-dev-shm-usage") as sb:
+                # 对齐参考项目：升级到 CDP Mode，反检测更强
+                try:
+                    sb.activate_cdp_mode()
+                    log("已激活 CDP Mode")
+                except Exception as e:
+                    log(f"CDP Mode 激活失败（继续 UC Mode）: {e}")
+                try:
+                    sb.driver.execute_cdp_cmd("Network.enable", {})
+                    sb.driver.execute_cdp_cmd("Network.setBlockedURLs", {
+                        "urls": ["*analytics.google.com*", "*google-analytics.com*",
+                                 "*googletagmanager.com*", "*googlesyndication.com*",
+                                 "*googleadservices.com*", "*doubleclick.net*",
+                                 "*adservice.google.com*"]})
+                    log("已拦截广告/统计域名")
+                except Exception:
+                    pass
                 log(f"访问 {BASE_URL}/login")
                 sb.open(f"{BASE_URL}/login")
                 sb.wait_for_ready_state_complete()
-                sb.sleep(3)
+                sb.sleep(5)
                 try:
                     sb.click('button[type="submit"]')
                 except Exception:
                     pass
-                sb.sleep(12)
+                try:
+                    sb.wait_for_element('input[type="email"]', timeout=35)
+                except Exception:
+                    log("35 秒内未出现邮箱输入框，继续尝试填写")
+                sb.sleep(3)
 
                 try:
                     if self._email:
-                        sb.type('input[type="email"]', self._email)
-                        sb.sleep(1)
-                    if self._password:
-                        sb.type('input[type="password"]', self._password)
+                        sb.input('input[type="email"]', self._email)
                         sb.sleep(3)
+                    if self._password:
+                        sb.input('input[type="password"]', self._password)
+                        sb.sleep(6)
                 except Exception as e:
                     return {"ok": False, "error": f"SeleniumBase 填写登录表单失败: {e}", "logs": logs[-10:]}
 
                 if sb_js(sb, ts_exists_js, False):
                     if not sb_wait_turnstile(sb):
-                        log("登录页 Turnstile 未通过，仍尝试提交")
-                sb.sleep(1)
+                        log("登录页 Turnstile 未通过，本轮不提交")
+                        return {"ok": False, "error": "登录页 Turnstile 未通过", "logs": logs[-10:]}
+                else:
+                    log("登录页未检测到 Turnstile 组件，直接提交")
+                sb.sleep(random.uniform(1.0, 2.0))
                 try:
                     sb.click('button[type="submit"]')
                 except Exception:
                     pass
                 log("提交登录")
-                sb.sleep(6)
-                sb.wait_for_ready_state_complete()
+                for _ in range(25):
+                    sb.sleep(1)
+                    try:
+                        cur_url = sb.get_current_url() or ""
+                    except Exception:
+                        cur_url = ""
+                    if "/login" not in cur_url or "error=" in cur_url:
+                        break
+                sb.sleep(1)
 
                 cur_url = sb.get_current_url()
                 log(f"登录后 URL: {cur_url}")
@@ -1244,7 +1495,7 @@ class BotHostingRenew(_PluginBase):
 
         except Exception as e:
             logger.error(f"[BotHosting][SB] 续期异常: {e}\n{traceback.format_exc()}")
-            return {"ok": False, "error": f"SeleniumBase 续期异常: {e}", "logs": logs[-10:]}
+            return {"ok": False, "fallback": True, "error": f"SeleniumBase 续期异常: {e}", "logs": logs[-10:]}
         finally:
             self._xvfb_active = False
             self.__stop_xvfb(xvfb_proc)
@@ -1324,31 +1575,36 @@ class BotHostingRenew(_PluginBase):
                 context.add_init_script(STEALTH_JS)
                 page = context.new_page()
                 page.set_default_timeout(30000)
+                # 对齐参考项目：拦截广告/统计域名，减少外链占用、避免拖慢 Turnstile 资源
+                try:
+                    page.route(TRACKER_URL_RE, lambda route: route.abort())
+                    log("已拦截广告/统计域名")
+                except Exception as e:
+                    logger.debug(f"[BotHosting] 注册拦截路由失败: {e}")
                 log(f"Turnstile 资源连通性: {self.__check_turnstile_net()}")
 
                 # 登录策略：session_token 优先（免登录页 Turnstile），被重定向到
                 # /login 或没有 token 时才走账号密码登录（登录页也带 Turnstile）
-                if loaded_state:
-                    # 持久化登录态里的 session_token 往往比配置里的新，先同步回来，
-                    # 避免再用配置里的旧 token 覆盖掉新 Cookie
-                    try:
-                        for c in context.cookies():
-                            value = c.get("value")
-                            if c.get("name") == "session_token" and value and value != self._session_token:
-                                self._session_token = value
-                                self.__save_config()
-                                log("已从持久化登录态同步 session_token")
-                                break
-                    except Exception:
-                        pass
-                    session_token = self._session_token
-                if session_token and not loaded_state:
+                if session_token:
+                    # 配置里的 token 是当前权威值（可能刚由 Discord OAuth/HTTP 刷新），优先生效
                     log("注入 session_token Cookie...")
                     context.add_cookies([
                         {"name": "session_token", "value": session_token, "url": f"{BASE_URL}/"},
                         {"name": "login", "value": "true", "url": f"{BASE_URL}/"},
                         {"name": "theme", "value": "system", "url": f"{BASE_URL}/"},
                     ])
+                elif loaded_state:
+                    # 配置无 token 时，从持久化登录态同步回配置供后续 HTTP 查询使用
+                    try:
+                        for c in context.cookies():
+                            value = c.get("value")
+                            if c.get("name") == "session_token" and value:
+                                self._session_token = value
+                                self.__save_config()
+                                log("已从持久化登录态同步 session_token")
+                                break
+                    except Exception:
+                        pass
                 if not self.__goto_billings(page, log):
                     if self._email and self._password:
                         log("token 失效或缺失，改用账号密码登录...")
@@ -1405,6 +1661,10 @@ class BotHostingRenew(_PluginBase):
                     pass
                 log("找到续期按钮，点击打开弹窗...")
                 renew_btn.click()
+                try:
+                    self.__handle_renew_prompts(page, log)
+                except Exception as e:
+                    log(f"处理续期弹窗前置提示异常（忽略）: {e}")
 
                 try:
                     page.wait_for_selector(DIALOG_SELECTOR, state="visible", timeout=15000)
@@ -1798,7 +2058,7 @@ class BotHostingRenew(_PluginBase):
     # ---------------------- 登录 / 结果校验 ----------------------
 
     def __login_with_password(self, page, log) -> bool:
-        """账号密码登录（对齐 eooce 流程：Continue -> 填邮箱密码 -> Turnstile -> 提交）"""
+        """账号密码登录（对齐 eooce/Auto-Renew-Bothosting 的 open_login_form + 登录 Turnstile 流程）"""
         log("使用账号密码登录...")
         try:
             page.goto(f"{BASE_URL}/login", wait_until="commit", timeout=45000)
@@ -1809,21 +2069,27 @@ class BotHostingRenew(_PluginBase):
         except Exception as e:
             log(f"登录页打开失败: {e}")
             return False
-        page.wait_for_timeout(3000)
+        page.wait_for_timeout(5000)
+        # 提前注入 Turnstile api.js，避免组件挂载时脚本还没下载完
+        try:
+            self.__ensure_turnstile_api(page, log)
+        except Exception as e:
+            log(f"预注入 Turnstile api.js 失败（忽略）: {e}")
         # 点击 Continue with email
         try:
             page.locator('button[type="submit"]').first.click(timeout=10000)
         except Exception as e:
             log(f"未找到 Continue 按钮（可能已在邮箱表单）: {e}")
-        # 等邮箱表单出现（最多 25 秒）
+        # 等邮箱表单出现（最多 35 秒）
         try:
-            page.wait_for_selector('input[type="email"]', timeout=25000)
+            page.wait_for_selector('input[type="email"]', timeout=35000)
         except Exception:
             log("登录页未出现邮箱输入框")
             return False
+        page.wait_for_timeout(3000)
         log("填写邮箱/密码...")
         page.fill('input[type="email"]', self._email)
-        page.wait_for_timeout(1000)
+        page.wait_for_timeout(3000)
         # 兼容两步登录：填邮箱后若密码框未出现，点一次继续
         try:
             if not page.locator('input[type="password"]').first.is_visible():
@@ -1832,31 +2098,35 @@ class BotHostingRenew(_PluginBase):
         except Exception:
             pass
         page.fill('input[type="password"]', self._password)
-        page.wait_for_timeout(4000)  # eooce 在填完密码后等待 3 秒再处理 Turnstile
-        # 登录页 Turnstile 是懒加载的：先确认组件是否出现，出现才等 token
-        widget_present = False
-        wd = time.time() + 12
-        while time.time() < wd:
-            try:
-                widget_present = bool(page.evaluate("""() => !!(document.querySelector('input[name="cf-turnstile-response"]')
-                    || document.querySelector('iframe[src*="challenges.cloudflare.com"]')
-                    || document.querySelector('.cf-turnstile'))"""))
-            except Exception:
-                widget_present = False
-            if widget_present:
-                break
-            page.wait_for_timeout(500)
-        if widget_present:
-            token = self.__wait_turnstile(page, log)
-            if not token:
-                log("登录页 Turnstile 组件存在但未拿到 token，本轮不提交")
+        page.wait_for_timeout(6000)
+        # 登录页 Turnstile：等待组件渲染；长时间没出现则探测线路可加载 api.js 再等 20 秒
+        if not self.__wait_turnstile_present(page, timeout=50):
+            log("登录页 50 秒内未检测到 Turnstile 组件，输出 DOM 诊断")
+            self.__diag_turnstile_dom(page, log)
+            state = self.__probe_turnstile_script(page, log)
+            if state == "ok" and self.__wait_turnstile_present(page, timeout=20):
+                log("Turnstile 组件已出现，继续验证")
+            else:
+                log("登录页 Turnstile 不可用，跳过提交（前端会拦截登录）")
                 return False
-            log(f"Turnstile 已通过（token 长度 {len(token)}），提交登录")
-        else:
-            log("登录页未检测到 Turnstile 组件，直接提交")
-        page.locator('button[type="submit"]').first.click()
-        page.wait_for_timeout(8000)
+        if not self.__wait_turnstile(page, log):
+            log("登录页 Turnstile 未拿到 token，本轮不提交")
+            return False
+        log("登录页 Turnstile 已通过，准备提交")
+        page.wait_for_timeout(random.randint(1000, 2000))
+        log("提交登录")
+        try:
+            page.locator('button[type="submit"]').first.click(timeout=10000)
+        except Exception as e:
+            log(f"提交登录按钮点击失败: {e}")
+            return False
+        # 等登录请求落地/跳转（最多 25 秒），避免固定 sleep 打断请求
         cur = page.url or ""
+        for _ in range(25):
+            page.wait_for_timeout(1000)
+            cur = page.url or ""
+            if "/login" not in cur or "error=" in cur:
+                break
         if "/login" in cur:
             log(f"登录后仍停留在登录页: {cur}")
             return False
@@ -2078,133 +2348,228 @@ class BotHostingRenew(_PluginBase):
         return None
 
     def __wait_turnstile(self, page, log) -> str:
-        """轮询 cf-turnstile-response；为空时按近似真人的节奏点击复选框
+        """轮询 Turnstile token；组件出现时按参考项目节奏轮换点击方式
 
-        Cloudflare Turnstile 在 SPA 弹窗里经常不自动初始化——即使 api.js 已经在
-        账单页加载过，续期弹窗的 widget 仍可能因反检测或时序问题不渲染。这里
-        主动兜底：手动注入 api.js、手动 render widget，确保组件出来再点击。
+        对齐 eooce/Auto-Renew-Bothosting 的 solve_turnstile：
+        - 首次等待 8 秒后开始尝试
+        - 两次点击至少间隔 25 秒 + 5 秒随机抖动，避免连点打断验证
+        - 每轮按 tier 轮换点击方式（OS 真实点击 / CDP 输入事件 / Playwright 鼠标）
         """
-        # 1. 先确保 api.js 加载（window.turnstile 存在）
-        def ensure_api():
-            """如果 window.turnstile 不存在，手动注入 api.js script 标签并等加载"""
-            try:
-                exists = page.evaluate("() => !!window.turnstile")
-                if exists:
-                    log("window.turnstile 已可用")
-                    return True
-            except Exception:
-                pass
-            log("window.turnstile 未加载，手动注入 api.js...")
-            inject_js = """(src) => new Promise(resolve => {
-                if (window.turnstile) { resolve(true); return; }
-                const s = document.createElement('script');
-                s.src = src; s.async = true; s.defer = true;
-                s.onload = () => {
-                    let t = 0;
-                    const tick = () => {
-                        t += 100;
-                        if (window.turnstile) resolve(true);
-                        else if (t < 8000) setTimeout(tick, 100);
-                        else resolve(false);
-                    };
-                    tick();
-                };
-                s.onerror = () => resolve(false);
-                document.head.appendChild(s);
-            })"""
-            try:
-                ok = page.evaluate(inject_js, TURNSTILE_API)
-                log(f"api.js 手动注入结果: {ok}")
-                return bool(ok)
-            except Exception as e:
-                log(f"api.js 手动注入异常: {e}")
-                return False
-
-        def ensure_widget():
-            """如果弹窗里没出现 Turnstile widget（.cf-turnstile / data-sitekey），
-            就手动 render。有些 SPA 虽然放了 data-sitekey 元素，但不主动调
-            turnstile.render()，需要我们帮它调。"""
-            try:
-                widget = page.evaluate("""() => {
-                    // 先找已存在的 widget iframe
-                    const hasFrame = !!document.querySelector('iframe[src*="challenges.cloudflare.com"]');
-                    if (hasFrame) return 'iframe';
-                    // 找带 data-sitekey 的容器（SPA 可能只放了这个但没调 render）
-                    const sk = document.querySelector('[data-sitekey]');
-                    if (sk) return 'sitekey:' + (sk.getAttribute('data-sitekey') || '')[:20];
-                    // 找 Turnstile 相关容器（有些 Svelte 组件会带这个 class）
-                    const cf = document.querySelector('.cf-turnstile, [class*="cf-turnstile"], [id*="cf-turnstile"]');
-                    if (cf) return 'cf-el';
-                    return '';
-                }""")
-                if widget:
-                    log(f"检测到 Turnstile 容器: {widget}")
-            except Exception:
-                widget = ""
-
-            if widget and widget.startswith("sitekey:") and page.evaluate("() => !!window.turnstile"):
-                log("发现 data-sitekey 但 widget 未渲染，手动调用 turnstile.render()...")
-                try:
-                    page.evaluate("""() => {
-                        const sk = document.querySelector('[data-sitekey]');
-                        if (sk && window.turnstile && window.turnstile.render) {
-                            try { window.turnstile.render(sk); return true; }
-                            catch (e) { try { window.turnstile.render('#' + sk.id); return true; } catch(e2) { return false; } }
-                        }
-                        return false;
-                    }""")
-                    page.wait_for_timeout(2000)
-                except Exception as e:
-                    log(f"手动 render 异常: {e}")
-
-        ensure_api()
-        ensure_widget()
-
-        # 2. 新版权 Turnstile 常渲染在 closed shadow DOM 里，主文档不一定能查到 iframe；
-        #    这里以 token 为准轮询（最长 30 秒），一旦出 token 立即返回，避免白等。
-        widget_seen = False
-        ready_deadline = time.time() + 30
-        while time.time() < ready_deadline:
+        try:
+            self.__ensure_turnstile_api(page, log)
+        except Exception:
+            pass
+        token = self.__read_turnstile_token(page)
+        if token:
+            return token
+        deadline = time.time() + TURNSTILE_WAIT
+        next_click = time.time() + 8.0
+        clicks = 0
+        attempts = 0
+        while time.time() < deadline:
             token = self.__read_turnstile_token(page)
             if token:
                 log(f"Turnstile 已通过（token 长度 {len(token)}）")
                 return token
-            if not widget_seen:
-                try:
-                    widget_seen = bool(page.evaluate("""() => !!(document.querySelector('input[name="cf-turnstile-response"]')
-                        || document.querySelector('iframe[src*="challenges.cloudflare.com"]')
-                        || document.querySelector('.cf-turnstile'))"""))
-                except Exception:
-                    pass
-                if widget_seen:
-                    log("Turnstile 组件已出现，等待 token...")
-            page.wait_for_timeout(1000)
-        log("30 秒内未拿到 Turnstile token（挑战可能被网络阻断或需要人工交互）")
+            if time.time() >= next_click:
+                clicks += 1
+                st = self.__turnstile_state(page)
+                log(f"第 {clicks} 轮状态: present={st.get('present')} iframe={st.get('iframe')} "
+                    f"token={st.get('token')} ts={st.get('ts')} win={st.get('win')} env={st.get('env')}")
+                cdp_ifr = self.__cdp_turnstile_iframes(page)
+                if cdp_ifr is not None:
+                    log(f"CDP 穿透 iframe: {cdp_ifr}")
+                if st.get("present") or st.get("iframe") or cdp_ifr:
+                    tier = attempts % 3
+                    attempts += 1
+                    log(f"第 {clicks} 次点击 Turnstile（方式 {tier + 1}/3）...")
+                    try:
+                        self.__click_turnstile(page, log, tier=tier)
+                    except Exception as e:
+                        log(f"点击 Turnstile 异常: {e}")
+                    self.__save_debug_shot(page, f"turnstile_{clicks}", log)
+                else:
+                    log("Turnstile 组件尚未渲染，不点击，等待 token...")
+                next_click = time.time() + 25.0 + random.uniform(0, 5.0)
+            page.wait_for_timeout(2000)
+        token = self.__read_turnstile_token(page)
+        if token:
+            return token
+        log("Turnstile 校验超时，未拿到 token")
+        return ""
 
+    def __ensure_turnstile_api(self, page, log) -> bool:
+        """预下载并注入 Turnstile api.js（对齐参考项目 ensure_turnstile_api）"""
+        global _TS_API_CACHE
         try:
-            log(f"window.turnstile 是否可用: {page.evaluate('() => !!window.turnstile')}")
+            if page.evaluate("() => typeof window.turnstile !== 'undefined'"):
+                log("Turnstile API 已就绪")
+                return True
         except Exception:
             pass
+        if not _TS_API_CACHE:
+            try:
+                resp = requests.get(TURNSTILE_API, headers={"User-Agent": USER_AGENT}, timeout=30)
+                resp.raise_for_status()
+                if len(resp.text) < 1000:
+                    raise RuntimeError(f"api.js 内容异常({len(resp.text)} bytes)")
+                _TS_API_CACHE = resp.text
+                log(f"已预下载 Turnstile api.js ({len(resp.text)} bytes)")
+            except Exception as e:
+                log(f"预下载 Turnstile api.js 失败: {type(e).__name__}: {e}")
+                return False
+        cdp = None
+        try:
+            cdp = page.context.new_cdp_session(page)
+            cdp.send("Runtime.evaluate", {
+                "expression": "(function(){\n" + _TS_API_CACHE + "\n})();"
+            })
+        except Exception as e:
+            try:
+                page.add_script_tag(content=_TS_API_CACHE)
+            except Exception as e2:
+                log(f"注入 Turnstile api.js 失败: {e} / {e2}")
+        finally:
+            if cdp:
+                try:
+                    cdp.detach()
+                except Exception:
+                    pass
+        try:
+            ready = bool(page.evaluate("() => typeof window.turnstile !== 'undefined'"))
+        except Exception:
+            ready = False
+        log(f"Turnstile API 注入结果: window.turnstile={'defined' if ready else 'undefined'}")
+        return ready
 
-        deadline = time.time() + TURNSTILE_WAIT
-        attempt = 0
-        next_click = time.time() + 6  # 先给组件几秒渲染时间
+    @staticmethod
+    def __wait_turnstile_present(page, timeout=12, interval=1.0) -> bool:
+        deadline = time.time() + timeout
         while time.time() < deadline:
-            token = self.__read_turnstile_token(page)
-            if token:
-                return token
-            if attempt < 10 and time.time() >= next_click:
-                attempt += 1
-                coords = self.__get_turnstile_coords(page)
-                if coords:
-                    log(f"第 {attempt} 次点击 Turnstile（坐标 {coords['cx']},{coords['cy']}，token 仍为空）")
-                    self.__click_turnstile(page)
-                else:
-                    log(f"第 {attempt} 次未定位到 Turnstile 可点击对象")
-                # eooce 的节奏：每 10~13 秒重试一次，带随机抖动更像真人
-                next_click = time.time() + random.uniform(8, 13)
-            page.wait_for_timeout(1500)
-        return ""
+            try:
+                if page.evaluate("() => { " + TURNSTILE_EXISTS_BODY_JS + " }"):
+                    return True
+            except Exception:
+                pass
+            page.wait_for_timeout(int(interval * 1000))
+        return False
+
+    def __probe_turnstile_script(self, page, log, timeout=15) -> str:
+        deadline = time.time() + timeout
+        state = "pending"
+        while time.time() < deadline:
+            try:
+                state = page.evaluate("""() => {
+                    if (typeof window.turnstile !== 'undefined') return 'ok';
+                    window.__tsProbe = window.__tsProbe || 'pending';
+                    if (!document.getElementById('__tsProbe')) {
+                        var s = document.createElement('script');
+                        s.id = '__tsProbe';
+                        s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+                        s.onload = function () { window.__tsProbe = 'ok'; };
+                        s.onerror = function () { window.__tsProbe = 'error'; };
+                        document.head.appendChild(s);
+                    }
+                    return window.__tsProbe;
+                }""") or "pending"
+            except Exception:
+                state = "pending"
+            if state in ("ok", "error"):
+                break
+            page.wait_for_timeout(1000)
+        state = str(state or "pending")
+        if state == "ok":
+            log("浏览器内 Turnstile 脚本可加载(线路可访问 challenges.cloudflare.com)")
+        elif state == "error":
+            log("浏览器内 Turnstile 脚本加载失败: 当前线路无法访问 challenges.cloudflare.com")
+        else:
+            log(f"浏览器内 Turnstile 脚本 {timeout} 秒未加载完成(线路过慢或被拦截)")
+        return state
+
+    def __diag_turnstile_dom(self, page, log):
+        try:
+            snap = page.evaluate("""() => {
+                var out = [];
+                var ifr = document.querySelectorAll('iframe');
+                out.push('top-doc iframes: ' + ifr.length);
+                for (var i = 0; i < ifr.length; i++) {
+                    var r = ifr[i].getBoundingClientRect();
+                    out.push('iframe w=' + Math.round(r.width) + ' h=' + Math.round(r.height) +
+                             ' src=' + (ifr[i].src || '').slice(0, 90));
+                }
+                var ts = document.querySelectorAll('[class*="turnstile"], [id*="turnstile"], input[name="cf-turnstile-response"]');
+                out.push('turnstile-ish elements: ' + ts.length);
+                for (var j = 0; j < ts.length; j++) {
+                    var rr = ts[j].getBoundingClientRect();
+                    var cls = (typeof ts[j].className === 'string') ? ts[j].className : (ts[j].getAttribute('class') || '');
+                    out.push(' - ' + ts[j].tagName + ' class=' + cls + ' w=' + Math.round(rr.width) + ' h=' + Math.round(rr.height));
+                }
+                out.push('window.turnstile=' + (typeof window.turnstile) + ' readyState=' + document.readyState);
+                return out.join('\\n');
+            }""") or ""
+        except Exception:
+            snap = ""
+        for line in str(snap).splitlines():
+            log(f"[diag] {line}")
+
+    def __cdp_turnstile_iframes(self, page):
+        """用 CDP 穿透 closed shadow root 找 Turnstile iframe（JS 看不到 closed shadow）"""
+        cdp = None
+        try:
+            cdp = page.context.new_cdp_session(page)
+            doc = cdp.send("DOM.getDocument", {"depth": -1, "pierce": True})
+        except Exception:
+            if cdp:
+                try:
+                    cdp.detach()
+                except Exception:
+                    pass
+            return None
+        out = []
+
+        def walk(n):
+            if n.get("nodeName") == "IFRAME":
+                attrs = n.get("attributes") or []
+                src = ""
+                for i in range(0, len(attrs) - 1, 2):
+                    if attrs[i] == "src":
+                        src = attrs[i + 1]
+                if "cloudflare" in src or "challenge" in src:
+                    box = None
+                    try:
+                        m = cdp.send("DOM.getBoxModel", {"nodeId": n.get("nodeId")})["model"]["border"]
+                        box = [round(m[0]), round(m[1]), round(m[2] - m[0]), round(m[5] - m[1])]
+                    except Exception:
+                        pass
+                    out.append({"src": src[:110], "box": box,
+                                "hasDoc": bool(n.get("contentDocument"))})
+            for c in (n.get("children") or []):
+                walk(c)
+            for c in (n.get("shadowRoots") or []):
+                walk(c)
+
+        walk(doc.get("root", {}))
+        try:
+            cdp.detach()
+        except Exception:
+            pass
+        return out
+
+    def __turnstile_state(self, page) -> dict:
+        try:
+            st = page.evaluate(TURNSTILE_STATE_JS)
+            return st if isinstance(st, dict) else {}
+        except Exception:
+            return {}
+
+    def __save_debug_shot(self, page, tag: str, log):
+        try:
+            d = "/config"
+            path = f"{d}/bothosting_debug_{tag}.png"
+            page.screenshot(path=path, timeout=10000)
+            log(f"已保存现场截图: {path}")
+        except Exception as e:
+            logger.debug(f"[BotHosting] 保存截图失败: {e}")
 
     def __check_turnstile_net(self) -> str:
         """从容器直接探测 Turnstile 脚本是否可达（直连，与浏览器一致），便于定位网络问题"""
@@ -2218,7 +2583,14 @@ class BotHostingRenew(_PluginBase):
 
     @staticmethod
     def __read_turnstile_token(page) -> str:
-        # eooce 同款：优先官方 JS 接口 getResponse()（显式渲染时 input 不一定及时写入）
+        # 对齐参考项目 TURNSTILE_TOKEN_JS：优先当前弹窗内的隐藏域，其次官方 getResponse()
+        try:
+            val = page.evaluate("() => { " + TURNSTILE_TOKEN_BODY_JS + " }") or ""
+            if val:
+                return val
+        except Exception:
+            pass
+        # 兜底：有些实现把 input 放进 iframe 内部
         js = """() => {
             try {
                 if (window.turnstile && window.turnstile.getResponse) {
@@ -2229,13 +2601,6 @@ class BotHostingRenew(_PluginBase):
             const el = document.querySelector('input[name="cf-turnstile-response"]');
             return el ? (el.value || '') : '';
         }"""
-        try:
-            val = page.evaluate(js) or ""
-            if val:
-                return val
-        except Exception:
-            pass
-        # 兜底：有些实现把 input 放进 iframe 内部
         for frame in page.frames:
             if "challenges.cloudflare.com" in (frame.url or ""):
                 try:
@@ -2248,23 +2613,211 @@ class BotHostingRenew(_PluginBase):
 
     @staticmethod
     def __get_turnstile_coords(page) -> Optional[Dict[str, int]]:
-        """使用 eooce 同款 JS 定位 Turnstile 实际可点击坐标（含 shadow DOM 与 token-input 父容器兜底）"""
+        """JS 定位 Turnstile 可点击坐标（弹窗作用域 + scrollIntoView + shadow DOM 兜底）"""
         try:
-            coords = page.evaluate(TURNSTILE_COORDS_JS)
+            coords = page.evaluate("() => { " + TS_COORDS_DIALOG_JS + " }")
             if coords and coords.get("cx") and coords.get("cy"):
                 return coords
         except Exception:
             pass
         return None
 
-    def __click_turnstile(self, page) -> bool:
-        """点击 Turnstile 复选框。
+    def __handle_renew_prompts(self, page, log):
+        """点击续期入口后可能出现的广告插页 / Continue with the free plan 提示（对齐参考项目）"""
+        page.wait_for_timeout(2000)
+        for _ in range(12):
+            try:
+                if page.evaluate("() => { " + AD_VIGNETTE_DETECT_BODY_JS + " }"):
+                    log("检测到广告插页，尝试关闭...")
+                    closed = False
+                    try:
+                        closed = bool(page.evaluate("() => { " + AD_VIGNETTE_CLOSE_BODY_JS + " }"))
+                    except Exception:
+                        pass
+                    if not closed:
+                        for fr in page.frames:
+                            if fr == page.main_frame:
+                                continue
+                            for sel in ('text=Close', 'text=Done', '[aria-label="Close"]'):
+                                try:
+                                    loc = fr.locator(sel)
+                                    if loc.count():
+                                        loc.first.click(timeout=2000)
+                                        closed = True
+                                        break
+                                except Exception:
+                                    continue
+                            if closed:
+                                break
+                    page.wait_for_timeout(2000)
+                    continue
+            except Exception:
+                pass
+            try:
+                btn = page.locator('button:has-text("Continue with the free plan")').first
+                if btn.count() and btn.is_visible():
+                    btn.click(timeout=3000)
+                    log("已点击 'Continue with the free plan'")
+                    page.wait_for_timeout(5000)
+                    continue
+            except Exception:
+                pass
+            try:
+                exists = bool(page.evaluate("() => { " + TURNSTILE_EXISTS_BODY_JS + " }"))
+                if page.locator(DIALOG_SELECTOR).count() or exists:
+                    break
+            except Exception:
+                pass
+            page.wait_for_timeout(1000)
 
-        Cloudflare 会拒绝纯程序化点击（CDP 注入的鼠标事件特征明显），eooce
-        方案能过的关键是用 xdotool 发真实 X11 鼠标事件。有头模式下优先走
-        xdotool 底层点击；无坐标时依次尝试 iframe checkbox、iframe 坐标兜底。
+    def __locate_turnstile_coords(self, page, log=None, locate_timeout: int = 10):
+        """定位 Turnstile 复选框视口坐标：优先 CDP 穿透 iframe 盒子，其次 JS（对齐参考项目）"""
+        emit = log or (lambda m: logger.info(f"[BotHosting] {m}"))
+        deadline = time.time() + locate_timeout
+        while time.time() < deadline:
+            try:
+                for item in (self.__cdp_turnstile_iframes(page) or []):
+                    box = item.get("box")
+                    if box and box[2] > 100 and box[3] > 20:
+                        return {"cx": int(box[0] + 30), "cy": int(box[1] + box[3] / 2),
+                                "src": "cdp"}
+            except Exception:
+                pass
+            coords = self.__get_turnstile_coords(page)
+            if coords:
+                coords = dict(coords)
+                coords["src"] = "js"
+                return coords
+            page.wait_for_timeout(1000)
+        emit("无法定位 Turnstile 坐标，输出现场 DOM 诊断")
+        self.__diag_turnstile_dom(page, emit)
+        return None
+
+    @staticmethod
+    def __xdotool_human_move(x: int, y: int, env: dict):
+        """分段移动鼠标，避免坐标瞬移（对齐参考项目 _human_mouse_move）"""
+        start = None
+        try:
+            r = subprocess.run(["xdotool", "getmouselocation", "--shell"],
+                               env=env, capture_output=True, text=True, timeout=3)
+            vals = {}
+            for line in (r.stdout or "").splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    vals[k] = v
+            start = (int(vals.get("X", 0)), int(vals.get("Y", 0)))
+        except Exception:
+            start = None
+        if not start:
+            try:
+                subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)],
+                               env=env, timeout=3, capture_output=True)
+            except Exception:
+                pass
+            return
+        sx, sy = start
+        steps = random.randint(4, 7)
+        for i in range(1, steps + 1):
+            t = i / steps
+            if i == steps:
+                mx, my = int(x), int(y)
+            else:
+                mx = int(sx + (x - sx) * t + random.uniform(-8, 8))
+                my = int(sy + (y - sy) * t + random.uniform(-8, 8))
+            try:
+                subprocess.run(["xdotool", "mousemove", str(mx), str(my)],
+                               env=env, timeout=2, capture_output=True)
+            except Exception:
+                pass
+            time.sleep(random.uniform(0.06, 0.18))
+
+    def __cdp_click_turnstile(self, page, coords, emit) -> bool:
+        if not coords:
+            return False
+        cdp_sess = None
+        try:
+            cx, cy = int(coords["cx"]), int(coords["cy"])
+            cdp_sess = page.context.new_cdp_session(page)
+            cdp_sess.send("Input.dispatchMouseEvent", {
+                "type": "mouseMoved", "x": cx, "y": cy, "button": "none", "buttons": 0,
+            })
+            page.wait_for_timeout(random.randint(120, 260))
+            cdp_sess.send("Input.dispatchMouseEvent", {
+                "type": "mousePressed", "x": cx, "y": cy,
+                "button": "left", "clickCount": 1, "buttons": 1,
+            })
+            page.wait_for_timeout(random.randint(60, 140))
+            cdp_sess.send("Input.dispatchMouseEvent", {
+                "type": "mouseReleased", "x": cx, "y": cy,
+                "button": "left", "clickCount": 1, "buttons": 0,
+            })
+            emit(f"CDP 点击 Turnstile ({cx},{cy})")
+            return True
+        except Exception as e:
+            emit(f"CDP 点击 Turnstile 失败: {e}")
+            return False
+        finally:
+            if cdp_sess:
+                try:
+                    cdp_sess.detach()
+                except Exception:
+                    pass
+
+    def __pw_click_turnstile(self, page, coords, emit) -> bool:
+        if coords:
+            try:
+                cx, cy = int(coords["cx"]), int(coords["cy"])
+                for _ in range(2):
+                    page.mouse.move(cx + random.uniform(-20, 20),
+                                    cy + random.uniform(-10, 10),
+                                    steps=random.randint(6, 12))
+                    page.wait_for_timeout(random.randint(80, 200))
+                page.mouse.move(cx, cy, steps=random.randint(8, 16))
+                page.wait_for_timeout(random.randint(150, 350))
+                page.mouse.click(cx, cy)
+                emit(f"Playwright 鼠标点击 Turnstile ({cx},{cy})")
+                return True
+            except Exception as e:
+                emit(f"Playwright 坐标点击 Turnstile 失败: {e}")
+        for _frame in page.frames:
+            if "challenges.cloudflare.com" not in (_frame.url or ""):
+                continue
+            for sel in ('input[type="checkbox"]', "#checkbox", 'label[for="checkbox"]'):
+                try:
+                    loc = _frame.locator(sel)
+                    if loc.count():
+                        loc.first.click(timeout=3000)
+                        emit("frame checkbox 点击 Turnstile")
+                        return True
+                except Exception:
+                    continue
+        try:
+            el = page.query_selector(TURNSTILE_FRAME_SELECTOR)
+            box = el.bounding_box() if el else None
+            if box and box.get("width"):
+                tx = box["x"] + box["width"] * 0.15
+                ty = box["y"] + box["height"] * 0.5
+                page.mouse.move(tx, ty, steps=random.randint(10, 20))
+                page.wait_for_timeout(random.randint(200, 500))
+                page.mouse.click(tx, ty)
+                emit("iframe 边界兜底点击 Turnstile")
+                return True
+        except Exception:
+            pass
+        return False
+
+    def __click_turnstile(self, page, log=None, tier: int = 0) -> bool:
+        """按 tier 轮换点击 Turnstile 复选框（对齐参考项目 click_turnstile）：
+        0: OS 级真实点击（Linux Xvfb 用 xdotool，含窗口激活与分段移动）
+        1: CDP Input.dispatchMouseEvent 可信鼠标事件
+        2: Playwright 鼠标轨迹点击 / iframe checkbox 兜底
         """
-        coords = self.__get_turnstile_coords(page)
+        emit = log or (lambda m: logger.info(f"[BotHosting] {m}"))
+        coords = self.__locate_turnstile_coords(page, emit)
+        if tier == 1:
+            return self.__cdp_click_turnstile(page, coords, emit)
+        if tier == 2:
+            return self.__pw_click_turnstile(page, coords, emit)
 
         # 1. 有头模式：xdotool 真实鼠标点击（和 eooce 的「底层点击」一致）
         if self._xvfb_active and shutil.which("xdotool"):
@@ -2294,11 +2847,11 @@ class BotHostingRenew(_PluginBase):
                             break
                     except Exception:
                         continue
-                subprocess.run(["xdotool", "mousemove", "--sync", str(ax), str(ay)],
-                               env=env, timeout=5, capture_output=True)
-                time.sleep(0.15)
+                self.__xdotool_human_move(ax, ay, env)
+                time.sleep(random.uniform(0.2, 0.6))
                 subprocess.run(["xdotool", "click", "1"],
                                env=env, timeout=5, capture_output=True)
+                emit(f"xdotool 底层点击 Turnstile ({ax},{ay})")
                 return True
             except Exception as e:
                 logger.debug(f"[BotHosting] xdotool 点击 Turnstile 失败: {e}")
@@ -2473,6 +3026,15 @@ class BotHostingRenew(_PluginBase):
             return None
         return {"http": self._proxy, "https": self._proxy}
 
+    def __discord_proxies(self) -> Optional[dict]:
+        """Discord 接口在国内常被墙：优先用插件代理配置，其次容器 PROXY_HOST"""
+        p = (self._proxy or os.environ.get("PROXY_HOST") or "").strip()
+        if not p:
+            return None
+        if "://" not in p:
+            p = "http://" + p
+        return {"http": p, "https": p}
+
     def __discord_login(self) -> Optional[str]:
         """Discord OAuth 纯 HTTP 登录，成功返回新 session_token
 
@@ -2524,6 +3086,7 @@ class BotHostingRenew(_PluginBase):
                         "channel_type": 10000,
                     },
                 },
+                proxies=self.__discord_proxies(),
                 timeout=30,
             )
             if r2.status_code != 200:
@@ -2726,6 +3289,27 @@ class BotHostingRenew(_PluginBase):
                             },
                         ]
                     },
+                    # 登录方式优先级
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [{
+                                    "component": "VSelect",
+                                    "props": {
+                                        "model": "login_priority",
+                                        "label": "登录方式优先级（session_token 失效时）",
+                                        "items": [
+                                            {"title": "账号密码优先（默认）", "value": LOGIN_PRIORITY_PASSWORD},
+                                            {"title": "Discord Token 优先", "value": LOGIN_PRIORITY_DISCORD},
+                                        ],
+                                    },
+                                }]
+                            },
+                        ]
+                    },
                     # cron
                     {
                         "component": "VRow",
@@ -2750,7 +3334,7 @@ class BotHostingRenew(_PluginBase):
                                     "props": {
                                         "model": "use_seleniumbase",
                                         "label": "使用 SeleniumBase（需 pip install seleniumbase）",
-                                        "placeholder": "uc 模式对 Cloudflare 绕过更强；未安装时自动回退 Playwright",
+                                        "placeholder": "对齐原项目：CDP Mode + chromium_arg --disable-dev-shm-usage；异常时回退 Playwright",
                                     },
                                 }]
                             },
@@ -2848,8 +3432,8 @@ class BotHostingRenew(_PluginBase):
                                     "component": "VTextField",
                                     "props": {
                                         "model": "proxy",
-                                        "label": "代理（可选，仅 GitHub API 用）",
-                                        "placeholder": "http://user:pass@host:port，留空直连；浏览器模拟与站点接口始终直连不走代理",
+                                        "label": "代理（可选，GitHub API 与 Discord 登录用）",
+                                        "placeholder": "http://user:pass@host:port，留空时 Discord 登录使用容器 PROXY_HOST；浏览器与 bot-hosting 始终直连",
                                     },
                                 }]
                             },
@@ -2943,6 +3527,7 @@ class BotHostingRenew(_PluginBase):
             "gh_ref": "main",
             "onlyonce": False,
             "use_seleniumbase": False,
+            "login_priority": LOGIN_PRIORITY_PASSWORD,
         }
 
     def get_page(self) -> List[dict]:
