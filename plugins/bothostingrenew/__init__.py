@@ -59,6 +59,9 @@ XVFB_DISPLAY = ":99"                    # 容器内有头模式使用的虚拟�
 STEALTH_JS = r"""
 // === 完整隐身脚本（对齐 SeleniumBase UC 模式） ===
 (function() {
+    // 只对主文档生效：Turnstile 的 cross-origin iframe 里如果被改写指纹，
+    // Cloudflare 自己的挑战脚本会拿到异常环境，表现就是"勾选后永远不给 token"
+    if (window.top !== window.self) return;
     // 1. navigator.webdriver — Cloudflare 最常用的检测点
     //    不仅覆盖属性访问，还要拦截 Object.getOwnPropertyDescriptor
     try {
@@ -71,13 +74,8 @@ STEALTH_JS = r"""
         });
     } catch(e) {}
 
-    // 2. navigator.plugins — 真实浏览器有 PDF Viewer 等插件
-    try {
-        Object.defineProperty(navigator, 'plugins', {
-            get: () => [1, 2, 3, 4, 5],
-            configurable: true,
-        });
-    } catch(e) {}
+    // 2. navigator.plugins 不要伪造：真实值是 PluginArray，替换成整数数组
+    //    反而是最明显的自动化特征（Turnstile 会读 plugins.length 与元素类型）
 
     // 3. navigator.languages
     try {
@@ -119,18 +117,8 @@ STEALTH_JS = r"""
         });
     } catch(e) {}
 
-    // 8. navigator.connection — 伪造网络信息
-    try {
-        Object.defineProperty(navigator, 'connection', {
-            get: () => ({
-                effectiveType: '4g',
-                rtt: 50,
-                downlink: 10,
-                saveData: false,
-            }),
-            configurable: true,
-        });
-    } catch(e) {}
+    // 8. navigator.connection 不要伪造：返回普通对象而非 NetworkInformation 实例，
+    //    同样属于可被识别的假指纹
 
     // 9. window.chrome — Chrome 特性（非 Chrome 浏览器没有）
     //    不仅要有 chrome 对象，还要让 chrome.runtime 支持消息通信
@@ -439,7 +427,7 @@ class BotHostingRenew(_PluginBase):
     # 插件图标
     plugin_icon = "https://bot-hosting.net/favicon.ico"
     # 插件版本
-    plugin_version = "1.4.0"
+    plugin_version = "1.4.1"
     # 插件作者
     plugin_author = "Cxquang"
     # 作者主页
@@ -1575,6 +1563,24 @@ class BotHostingRenew(_PluginBase):
                 context.add_init_script(STEALTH_JS)
                 page = context.new_page()
                 page.set_default_timeout(30000)
+                # 记录 Cloudflare 挑战域名的失败请求，用于区分"网络被阻断"与"指纹被判定"
+                self._ts_netfail: List[str] = []
+                try:
+                    def _on_reqfail(req):
+                        u = req.url or ""
+                        if "challenges.cloudflare.com" in u or "challenge-platform" in u:
+                            self._ts_netfail.append(f"FAIL {req.failure} {u[:110]}")
+
+                    def _on_resp(resp):
+                        u = resp.url or ""
+                        if (("challenges.cloudflare.com" in u or "challenge-platform" in u)
+                                and resp.status >= 400):
+                            self._ts_netfail.append(f"HTTP {resp.status} {u[:110]}")
+
+                    page.on("requestfailed", _on_reqfail)
+                    page.on("response", _on_resp)
+                except Exception:
+                    pass
                 # 对齐参考项目：拦截广告/统计域名，减少外链占用、避免拖慢 Turnstile 资源
                 try:
                     page.route(TRACKER_URL_RE, lambda route: route.abort())
@@ -2348,12 +2354,12 @@ class BotHostingRenew(_PluginBase):
         return None
 
     def __wait_turnstile(self, page, log) -> str:
-        """轮询 Turnstile token；组件出现时按参考项目节奏轮换点击方式
+        """处理 Turnstile：点一次后耐心等 token，避免反复点击把验证重置
 
-        对齐 eooce/Auto-Renew-Bothosting 的 solve_turnstile：
-        - 首次等待 8 秒后开始尝试
-        - 两次点击至少间隔 25 秒 + 5 秒随机抖动，避免连点打断验证
-        - 每轮按 tier 轮换点击方式（OS 真实点击 / CDP 输入事件 / Playwright 鼠标）
+        截图确认的现象：点击后复选框立刻变成已勾选，但 token 迟迟不写入。
+        此时若继续按 25 秒节奏点击，widget 会被重置（每轮 iframe src 都不同），
+        于是永远等不到 token。改为：点击 → 长时间只轮询并打印 iframe 内部状态
+        → 仍无 token 才换一种点击方式再等一轮 → 都失败由上层重开页面。
         """
         try:
             self.__ensure_turnstile_api(page, log)
@@ -2363,40 +2369,73 @@ class BotHostingRenew(_PluginBase):
         if token:
             return token
         deadline = time.time() + TURNSTILE_WAIT
-        next_click = time.time() + 8.0
-        clicks = 0
-        attempts = 0
-        while time.time() < deadline:
-            token = self.__read_turnstile_token(page)
-            if token:
-                log(f"Turnstile 已通过（token 长度 {len(token)}）")
-                return token
-            if time.time() >= next_click:
-                clicks += 1
-                st = self.__turnstile_state(page)
-                log(f"第 {clicks} 轮状态: present={st.get('present')} iframe={st.get('iframe')} "
-                    f"token={st.get('token')} ts={st.get('ts')} win={st.get('win')} env={st.get('env')}")
-                cdp_ifr = self.__cdp_turnstile_iframes(page)
-                if cdp_ifr is not None:
-                    log(f"CDP 穿透 iframe: {cdp_ifr}")
-                if st.get("present") or st.get("iframe") or cdp_ifr:
-                    tier = attempts % 3
-                    attempts += 1
-                    log(f"第 {clicks} 次点击 Turnstile（方式 {tier + 1}/3）...")
-                    try:
-                        self.__click_turnstile(page, log, tier=tier)
-                    except Exception as e:
-                        log(f"点击 Turnstile 异常: {e}")
-                    self.__save_debug_shot(page, f"turnstile_{clicks}", log)
-                else:
-                    log("Turnstile 组件尚未渲染，不点击，等待 token...")
-                next_click = time.time() + 25.0 + random.uniform(0, 5.0)
-            page.wait_for_timeout(2000)
+        if not self.__wait_turnstile_present(page, timeout=15):
+            log("Turnstile 组件 15 秒内未渲染，仍尝试点击兜底")
+        stages = [
+            ("CDP 可信鼠标点击", 60, lambda: self.__click_turnstile(page, log, tier=1)),
+            ("xdotool 系统级点击", 40, lambda: self.__click_turnstile(page, log, tier=0)),
+            ("Playwright 鼠标点击", 25, lambda: self.__click_turnstile(page, log, tier=2)),
+        ]
+        for idx, (name, wait_sec, do_click) in enumerate(stages):
+            if time.time() >= deadline:
+                break
+            try:
+                do_click()
+                log(f"已用[{name}]点击 Turnstile（第 {idx + 1} 次），等待 token 最多 {wait_sec} 秒")
+            except Exception as e:
+                log(f"[{name}]点击异常: {e}")
+                continue
+            self.__save_debug_shot(page, f"turnstile_click{idx + 1}", log)
+            sub_deadline = min(deadline, time.time() + wait_sec)
+            last_report = 0.0
+            while time.time() < sub_deadline:
+                token = self.__read_turnstile_token(page)
+                if token:
+                    log(f"Turnstile 已通过（token 长度 {len(token)}）")
+                    return token
+                if time.time() - last_report >= 20:
+                    last_report = time.time()
+                    st = self.__turnstile_state(page)
+                    log(f"等待 token 中: present={st.get('present')} token={st.get('token')} "
+                        f"ts={st.get('ts')}")
+                    self.__turnstile_frame_report(page, log)
+                page.wait_for_timeout(2000)
+            log(f"{wait_sec} 秒内未拿到 token，换一种点击方式")
         token = self.__read_turnstile_token(page)
         if token:
             return token
+        self.__ts_netfail_report(log)
         log("Turnstile 校验超时，未拿到 token")
         return ""
+
+    def __turnstile_frame_report(self, page, log):
+        """读取 challenges.cloudflare.com 子帧内部文本，区分“验证中”与“验证失败”"""
+        frames = []
+        try:
+            frames = [f for f in page.frames if "challenge" in (f.url or "")]
+        except Exception:
+            pass
+        if not frames:
+            log("[ts] 未获取到 challenges.cloudflare.com 子帧（可能尚未附加）")
+            return
+        for i, fr in enumerate(frames[:2]):
+            try:
+                info = fr.evaluate("""() => ({
+                    ready: document.readyState,
+                    text: (document.body ? (document.body.innerText || '') : '').slice(0, 160),
+                    widgets: document.querySelectorAll('input, button, a').length,
+                })""")
+            except Exception as e:
+                info = {"err": str(e)[:80]}
+            log(f"[ts] 帧{i} {fr.url[:90]} -> {info}")
+
+    def __ts_netfail_report(self, log):
+        items = getattr(self, "_ts_netfail", None) or []
+        if not items:
+            log("[ts-net] 未捕获到 challenges.cloudflare.com 的失败请求")
+            return
+        for it in items[-8:]:
+            log(f"[ts-net] {it}")
 
     def __ensure_turnstile_api(self, page, log) -> bool:
         """预下载并注入 Turnstile api.js（对齐参考项目 ensure_turnstile_api）"""
