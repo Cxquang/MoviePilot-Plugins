@@ -57,13 +57,14 @@ XVFB_DISPLAY = ":99"                    # 容器内有头模式使用的虚拟�
 
 # 反自动化检测脚本：Cloudflare Turnstile 会检查 webdriver/headless 指纹
 STEALTH_JS = r"""
-// === 完整隐身脚本（对齐 SeleniumBase UC 模式） ===
+// === 最小化隐身脚本 ===
+// 原则：只掩盖自动化标记，不再伪造任何"与真实环境矛盾"的属性。
+// 之前伪造 plugins(整数数组)/platform(Win32 vs Linux UA)/connection/outerWidth，
+// 会让 Cloudflare 挑战判定指纹自相矛盾，直接 401 且永远不发 token。
 (function() {
-    // 只对主文档生效：Turnstile 的 cross-origin iframe 里如果被改写指纹，
-    // Cloudflare 自己的挑战脚本会拿到异常环境，表现就是"勾选后永远不给 token"
+    // 只对主文档生效：Turnstile 的 cross-origin iframe 里不能改动环境
     if (window.top !== window.self) return;
-    // 1. navigator.webdriver — Cloudflare 最常用的检测点
-    //    不仅覆盖属性访问，还要拦截 Object.getOwnPropertyDescriptor
+    // 1. navigator.webdriver — 唯一必要的自动化标记掩盖
     try {
         delete navigator.webdriver;
     } catch(e) {}
@@ -73,99 +74,14 @@ STEALTH_JS = r"""
             configurable: true,
         });
     } catch(e) {}
-
-    // 2. navigator.plugins 不要伪造：真实值是 PluginArray，替换成整数数组
-    //    反而是最明显的自动化特征（Turnstile 会读 plugins.length 与元素类型）
-
-    // 3. navigator.languages
-    try {
-        Object.defineProperty(navigator, 'languages', {
-            get: () => ['en-US', 'en'],
-            configurable: true,
-        });
-    } catch(e) {}
-
-    // 4. navigator.platform — Playwright 默认是 Linux x86_64 或 Win32
-    try {
-        Object.defineProperty(navigator, 'platform', {
-            get: () => 'Win32',
-            configurable: true,
-        });
-    } catch(e) {}
-
-    // 5. navigator.hardwareConcurrency
-    try {
-        Object.defineProperty(navigator, 'hardwareConcurrency', {
-            get: () => 8,
-            configurable: true,
-        });
-    } catch(e) {}
-
-    // 6. navigator.deviceMemory
-    try {
-        Object.defineProperty(navigator, 'deviceMemory', {
-            get: () => 8,
-            configurable: true,
-        });
-    } catch(e) {}
-
-    // 7. navigator.maxTouchPoints — 桌面浏览器是 0
-    try {
-        Object.defineProperty(navigator, 'maxTouchPoints', {
-            get: () => 0,
-            configurable: true,
-        });
-    } catch(e) {}
-
-    // 8. navigator.connection 不要伪造：返回普通对象而非 NetworkInformation 实例，
-    //    同样属于可被识别的假指纹
-
-    // 9. window.chrome — Chrome 特性（非 Chrome 浏览器没有）
-    //    不仅要有 chrome 对象，还要让 chrome.runtime 支持消息通信
-    try {
-        if (!window.chrome) {
-            window.chrome = {
-                runtime: {
-                    connect: () => ({ onMessage: { addListener() {} }, disconnect() {} }),
-                    sendMessage: () => {},
-                    id: undefined,
-                },
-                loadTimes: () => ({}),
-                csi: () => ({}),
-                app: { isInstalled: false, InstallState: { DISABLED: 'disabled', INSTALLED: 'installed' } },
-            };
-        }
-    } catch(e) {}
-
-    // 10. window.outerWidth/outerHeight — 模拟真实窗口边框
-    try {
-        Object.defineProperty(window, 'outerWidth', { get: () => 1382 });
-        Object.defineProperty(window, 'outerHeight', { get: () => 800 });
-    } catch(e) {}
-
-    // 11. navigator.permissions.query — 完整拦截
-    try {
-        const origQuery = window.navigator.permissions.query.bind(window.navigator.permissions);
-        window.navigator.permissions.query = (parameters) => {
-            if (parameters.name === 'notifications') {
-                return Promise.resolve({ state: Notification.permission });
-            }
-            if (parameters.name === 'geolocation') {
-                return Promise.resolve({ state: 'prompt' });
-            }
-            if (parameters.name === 'midi' || parameters.name === 'sysex') {
-                return Promise.resolve({ state: 'denied' });
-            }
-            return origQuery(parameters);
-        };
-    } catch(e) {}
-
-    // 12. Playwright 自带的 __playwright_evaluation_script__ 会暴露
+    // 2. Playwright 注入的全局变量
     try {
         delete window.__playwright_evaluation_script__;
     } catch(e) {}
-
-    // 13. Document.prototype.$cdp — 有些自动化框架会注入
+    try {
+        delete window.__playwright__binding__;
+    } catch(e) {}
+    // 3. Document 上的 CDP 痕迹
     try {
         if (window.document && !window.document.$cdp) {
             Object.defineProperty(window.document, '$cdp', {
@@ -361,6 +277,9 @@ TURNSTILE_STATE_JS = """
         env.lang = navigator.language;
         env.focus = document.hasFocus();
         env.vis = document.visibilityState;
+        env.plat = navigator.platform;
+        env.uad = (navigator.userAgentData && navigator.userAgentData.platform) || '';
+        env.ua = (navigator.userAgent || '').slice(0, 110);
     } catch (e) {}
     return {iframe: ifr, present: !!inp, wrapRect: wrapRect,
             token: tok.length, ts: typeof window.turnstile, env: env,
@@ -427,7 +346,7 @@ class BotHostingRenew(_PluginBase):
     # 插件图标
     plugin_icon = "https://bot-hosting.net/favicon.ico"
     # 插件版本
-    plugin_version = "1.4.1"
+    plugin_version = "1.4.2"
     # 插件作者
     plugin_author = "Cxquang"
     # 作者主页
@@ -1513,28 +1432,21 @@ class BotHostingRenew(_PluginBase):
             with sync_playwright() as p:
                 browser, xvfb_proc = self.__launch_chromium(p, "", log)
 
-                # 动态 UA：从 browser.version 提取 Chromium 主版本号，
-                # 拼接成真实 Chrome UA（避免 UA 和实际 Chromium 版本不匹配的指纹）
+                # 使用浏览器原生 UA/客户端提示，不做跨平台伪造：
+                # 之前把 Linux Chromium 的 UA 改成 Windows Chrome，而 navigator.userAgentData
+                # 仍然是 Linux，Cloudflare 挑战会因指纹自相矛盾直接返回 401（/pat/ 接口），
+                # 表现为"复选框勾上了但永远不发 token"。
                 chromium_ver = browser.version  # 形如 "128.0.0.0"
-                ua = (
-                    f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    f"AppleWebKit/537.36 (KHTML, like Gecko) "
-                    f"Chrome/{chromium_ver} Safari/537.36"
-                )
-                log(f"Chromium 版本: {chromium_ver}, UA: Chrome/{chromium_ver}")
+                log(f"Chromium 版本: {chromium_ver}（使用浏览器原生 UA/CH，不做跨平台伪造）")
 
                 ctx_kwargs: Dict[str, Any] = {
-                    "user_agent": ua,
                     "locale": "en-US",
                     "timezone_id": "Asia/Shanghai",  # 与家宽出口地理位置一致，避免时区/IP 错配被风控
-                    "viewport": {"width": 1366, "height": 768},  # inner size，outer 在 STEALTH_JS 里伪装成 1382x800
+                    "viewport": {"width": 1366, "height": 768},
                     "screen": {"width": 1920, "height": 1080},
                     "ignore_https_errors": True,
                     "extra_http_headers": {
                         "Accept-Language": "en-US,en;q=0.9",
-                        "sec-ch-ua": f'"Not.A/Brand";v="8", "Chromium";v="{chromium_ver.split(".")[0]}", "Google Chrome";v="{chromium_ver.split(".")[0]}"',
-                        "sec-ch-ua-mobile": "?0",
-                        "sec-ch-ua-platform": '"Windows"',
                     },
                     "permissions": ["notifications"],
                 }
@@ -2438,8 +2350,23 @@ class BotHostingRenew(_PluginBase):
             log(f"[ts-net] {it}")
 
     def __ensure_turnstile_api(self, page, log) -> bool:
-        """预下载并注入 Turnstile api.js（对齐参考项目 ensure_turnstile_api）"""
+        """确保 window.turnstile 可用；站点已在加载 api.js 时不重复注入（避免双运行时）"""
         global _TS_API_CACHE
+        # 站点自己已经引了 api.js：等它加载完成，绝不再注入第二份
+        try:
+            has_tag = bool(page.evaluate(
+                "() => !!document.querySelector('script[src*=\"challenges.cloudflare.com\"]')"))
+        except Exception:
+            has_tag = False
+        if has_tag:
+            for _ in range(30):
+                try:
+                    if page.evaluate("() => typeof window.turnstile !== 'undefined'"):
+                        log("站点自带的 Turnstile api.js 已就绪（未重复注入）")
+                        return True
+                except Exception:
+                    pass
+                page.wait_for_timeout(500)
         try:
             if page.evaluate("() => typeof window.turnstile !== 'undefined'"):
                 log("Turnstile API 已就绪")
