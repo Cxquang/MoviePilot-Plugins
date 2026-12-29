@@ -367,7 +367,7 @@ class BotHostingRenew(_PluginBase):
     # 插件图标
     plugin_icon = "https://bot-hosting.net/favicon.ico"
     # 插件版本
-    plugin_version = "1.5.0"
+    plugin_version = "1.5.1"
     # 插件作者
     plugin_author = "Cxquang"
     # 作者主页
@@ -1866,17 +1866,33 @@ class BotHostingRenew(_PluginBase):
         launch_kwargs: Dict[str, Any] = {"args": args}
         if proxy:
             launch_kwargs["proxy"] = {"server": proxy}
-        # 优先用真实 Google Chrome（brands 含 "Google Chrome"），
-        # Playwright 自带 Chromium 的 UA-CH brands 只有 "Chromium"，
-        # 与 UA 里的 Chrome/xxx 不一致，Cloudflare 挑战会拒发 token
-        for _ch in ("chrome", "msedge"):
-            try:
-                p.chromium.launch(channel=_ch, headless=True, args=["--no-sandbox"]).close()
-                launch_kwargs["channel"] = _ch
-                log(f"使用系统已安装的真实浏览器内核: {_ch}")
-                break
-            except Exception:
+        # 优先用系统真实 Chrome（容器里通常是 /usr/local/bin/google-chrome）。
+        # Playwright 的 channel 只认少数固定路径，找不到 /usr/local/bin 下的，
+        # 所以直接按可执行文件启动；自带 Chromium 的 UA-CH brands 没有 Google Chrome，
+        # 与 UA 里的 Chrome/xxx 不一致，Cloudflare 挑战会拒发 token。
+        for _name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+            _exe = shutil.which(_name)
+            if not _exe:
                 continue
+            launch_kwargs["executable_path"] = _exe
+            try:
+                _ver = subprocess.run([_exe, "--version"], capture_output=True,
+                                      text=True, timeout=10).stdout.strip()
+            except Exception:
+                _ver = ""
+            log(f"使用系统真实浏览器: {_exe}（{_ver or '版本未知'}）")
+            break
+        else:
+            for _ch in ("chrome", "msedge"):
+                try:
+                    p.chromium.launch(channel=_ch, headless=True, args=["--no-sandbox"]).close()
+                    launch_kwargs["channel"] = _ch
+                    log(f"使用 Playwright channel 浏览器: {_ch}")
+                    break
+                except Exception:
+                    continue
+            else:
+                log("未找到系统 Chrome，回退 Playwright 自带 Chromium（挑战可能拒发 token）")
 
         xvfb_proc = None
         if os.name == "nt":
@@ -1967,11 +1983,18 @@ class BotHostingRenew(_PluginBase):
             pass
 
     def __launch_retry(self, p, launch_kwargs: dict, log):
-        """启动 Chromium，未安装时自动下载二进制"""
+        """启动浏览器；系统 Chrome 不可用时回退自带 Chromium，未安装则自动下载"""
         try:
             return p.chromium.launch(**launch_kwargs)
         except Exception as e:
             msg = str(e)
+            if launch_kwargs.get("executable_path"):
+                log(f"系统 Chrome 启动失败（{msg.splitlines()[0][:120]}），回退自带 Chromium")
+                launch_kwargs = {k: v for k, v in launch_kwargs.items() if k != "executable_path"}
+                try:
+                    return p.chromium.launch(**launch_kwargs)
+                except Exception as e2:
+                    msg = str(e2)
             if "Executable doesn't exist" in msg or "playwright install" in msg:
                 log("Chromium 未安装，开始下载（首次约 150MB，存放在 "
                     f"{os.environ.get('PLAYWRIGHT_BROWSERS_PATH')}）...")
