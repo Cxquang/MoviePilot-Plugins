@@ -367,7 +367,7 @@ class BotHostingRenew(_PluginBase):
     # 插件图标
     plugin_icon = "https://bot-hosting.net/favicon.ico"
     # 插件版本
-    plugin_version = "1.6.0"
+    plugin_version = "1.6.1"
     # 插件作者
     plugin_author = "Cxquang"
     # 作者主页
@@ -1475,17 +1475,22 @@ class BotHostingRenew(_PluginBase):
                     "permissions": ["notifications"],
                 }
                 # 浏览器代理：配了就把浏览器与 Turnstile 一起改出口（对齐参考项目）
-                if self._browser_proxy:
-                    _bp = self._browser_proxy
-                    if "://" not in _bp:
-                        _bp = "http://" + _bp
-                    ctx_kwargs["proxy"] = {"server": _bp}
-                    log(f"浏览器挂载代理: {self.__mask_proxy(_bp)}（Turnstile 同走该出口）")
-                    _geo = self.__detect_geo(_bp, log)
+                _bp_info = self.__parse_proxy(self._browser_proxy) if self._browser_proxy else None
+                if _bp_info:
+                    _pd: Dict[str, Any] = {"server": _bp_info["server"]}
+                    if _bp_info["username"]:
+                        _pd["username"] = _bp_info["username"]
+                        _pd["password"] = _bp_info["password"]
+                    ctx_kwargs["proxy"] = _pd
+                    log(f"浏览器挂载代理: {self.__mask_proxy(_bp_info['url'])}"
+                        f"（Turnstile 同走该出口）")
+                    _geo = self.__detect_geo(_bp_info["url"], log)
                     if _geo.get("timezone"):
                         ctx_kwargs["timezone_id"] = _geo["timezone"]
                         log(f"浏览器时区对齐出口IP: {_geo['timezone']}"
                             f"（出口 IP {_geo.get('ip') or '未知'}，{_geo.get('country') or ''}）")
+                elif self._browser_proxy:
+                    log("浏览器代理格式无法识别，已忽略（支持 b2proxy 四种格式与 http://user:pass@host:port）")
                 else:
                     log("浏览器直连（未配置浏览器代理）")
                 context = None
@@ -3066,6 +3071,68 @@ class BotHostingRenew(_PluginBase):
         """代理地址脱敏，避免日志泄露账号密码"""
         return re.sub(r"//([^:@/]+):([^@/]+)@", r"//\1:***@", proxy)
 
+    @staticmethod
+    def __parse_proxy(raw: str) -> Optional[dict]:
+        """把各种代理粘贴格式归一化为 {server, username, password, url}
+
+        兼容 b2proxy 的四种输出格式：
+          hostname:port:username:password
+          username:password:hostname:port
+          username:password@hostname:port
+          hostname:port@username:password
+        以及常规 URL 形式：http://user:pass@host:port、socks5://host:port
+        """
+        s = (raw or "").strip().strip('"').strip("'").replace(" ", "")
+        if not s:
+            return None
+        scheme = "http"
+        if "://" in s:
+            scheme, s = s.split("://", 1)
+            scheme = (scheme or "http").lower()
+        user = pwd = host = port = ""
+
+        def looks_host(x: str) -> bool:
+            if ":" not in x:
+                return False
+            h = x.rsplit(":", 1)[0]
+            return ("." in h) or h.lower() == "localhost"
+
+        if "@" in s:
+            left, right = s.split("@", 1)
+            if looks_host(left) and not looks_host(right):
+                host, port = left.rsplit(":", 1)
+                if ":" in right:
+                    user, pwd = right.split(":", 1)
+                else:
+                    user = right
+            else:
+                if ":" in left:
+                    user, pwd = left.split(":", 1)
+                else:
+                    user = left
+                host, port = right.rsplit(":", 1)
+        else:
+            parts = s.split(":")
+            if len(parts) == 2:
+                host, port = parts
+            elif len(parts) == 4:
+                if looks_host(f"{parts[0]}:{parts[1]}") or "." in parts[0]:
+                    host, port, user, pwd = parts[0], parts[1], parts[2], parts[3]
+                elif looks_host(f"{parts[2]}:{parts[3]}") or "." in parts[2]:
+                    user, pwd, host, port = parts[0], parts[1], parts[2], parts[3]
+                elif parts[1].isdigit() and not parts[3].isdigit():
+                    host, port, user, pwd = parts[0], parts[1], parts[2], parts[3]
+                else:
+                    user, pwd, host, port = parts[0], parts[1], parts[2], parts[3]
+            else:
+                return None
+        host, port = host.strip(), port.strip()
+        if not host or not port.isdigit():
+            return None
+        server = f"{scheme}://{host}:{port}"
+        url = f"{scheme}://{user}:{pwd}@{host}:{port}" if user else server
+        return {"server": server, "username": user, "password": pwd, "url": url}
+
     def __detect_geo(self, proxy: str, log=None) -> dict:
         """通过出口 IP 查时区/国家，用于浏览器时区对齐（走代理或直连均可）"""
         try:
@@ -3085,19 +3152,18 @@ class BotHostingRenew(_PluginBase):
         return {}
 
     def __req_proxies(self) -> Optional[dict]:
-        """仅 GitHub API 备用方案使用代理；浏览器与站点接口一律直连（家用网络干净）"""
-        if not self._proxy:
+        """仅 GitHub API 备用方案使用代理；浏览器与站点接口默认直连"""
+        p = self.__parse_proxy(self._proxy) if self._proxy else None
+        if not p:
             return None
-        return {"http": self._proxy, "https": self._proxy}
+        return {"http": p["url"], "https": p["url"]}
 
     def __discord_proxies(self) -> Optional[dict]:
         """Discord 接口在国内常被墙：优先用插件代理配置，其次容器 PROXY_HOST"""
-        p = (self._proxy or os.environ.get("PROXY_HOST") or "").strip()
+        p = self.__parse_proxy(self._proxy or os.environ.get("PROXY_HOST") or "")
         if not p:
             return None
-        if "://" not in p:
-            p = "http://" + p
-        return {"http": p, "https": p}
+        return {"http": p["url"], "https": p["url"]}
 
     def __discord_login(self) -> Optional[str]:
         """Discord OAuth 纯 HTTP 登录，成功返回新 session_token
@@ -3509,7 +3575,8 @@ class BotHostingRenew(_PluginBase):
                                     "props": {
                                         "model": "browser_proxy",
                                         "label": "浏览器代理（可选，过 Cloudflare 用）",
-                                        "placeholder": "http://user:pass@host:port，留空直连；填写后浏览器与 Turnstile 全部走该代理，并按出口 IP 自动对齐时区",
+                                        "placeholder": "支持 b2proxy 四种格式粘贴：host:port:user:pass / user:pass:host:port / "
+                                                       "user:pass@host:port / host:port@user:pass，也支持 http://user:pass@host:port；留空直连",
                                     },
                                 }]
                             },
