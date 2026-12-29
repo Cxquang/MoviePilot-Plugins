@@ -173,12 +173,26 @@ function __findDialog() {
 
 # Turnstile token：优先读取当前可见弹窗内的隐藏域
 TURNSTILE_TOKEN_BODY_JS = DIALOG_HELPERS_JS + """
+function __bestToken() {
+    var best = '';
+    var els = document.querySelectorAll('input[name="cf-turnstile-response"]');
+    for (var i = 0; i < els.length; i++) {
+        var v = els[i].value || '';
+        if (v.length > best.length) best = v;
+    }
+    return best;
+}
+var tok = __bestToken();
+if (tok) return tok;
+try {
+    if (window.turnstile && window.turnstile.getResponse) {
+        var t = window.turnstile.getResponse();
+        if (t) return t;
+    }
+} catch (e) {}
 var dlg = __findDialog();
 var el = dlg ? dlg.querySelector('input[name="cf-turnstile-response"]') : null;
-if (!el) el = document.querySelector('input[name="cf-turnstile-response"]');
 if (el && el.value) return el.value;
-try { if (window.turnstile && window.turnstile.getResponse) {
-        var t = window.turnstile.getResponse(); if (t) return t; } } catch (e) {}
 return '';
 """
 
@@ -280,9 +294,16 @@ TURNSTILE_STATE_JS = """
         env.plat = navigator.platform;
         env.uad = (navigator.userAgentData && navigator.userAgentData.platform) || '';
         env.ua = (navigator.userAgent || '').slice(0, 110);
+        env.brands = navigator.userAgentData && navigator.userAgentData.brands
+            ? navigator.userAgentData.brands.map(function (b) { return b.brand; }).join('|') : '';
     } catch (e) {}
+    var inps = [];
+    var allInputs = document.querySelectorAll('input[name="cf-turnstile-response"]');
+    for (var k = 0; k < allInputs.length; k++) inps.push((allInputs[k].value || '').length);
+    var widgetCount = document.querySelectorAll('.cf-turnstile, [data-sitekey]').length;
     return {iframe: ifr, present: !!inp, wrapRect: wrapRect,
             token: tok.length, ts: typeof window.turnstile, env: env,
+            inps: inps, widgets: widgetCount,
             win: [window.screenX, window.screenY, window.outerHeight, window.innerHeight]};
 }
 """
@@ -346,7 +367,7 @@ class BotHostingRenew(_PluginBase):
     # 插件图标
     plugin_icon = "https://bot-hosting.net/favicon.ico"
     # 插件版本
-    plugin_version = "1.4.2"
+    plugin_version = "1.5.0"
     # 插件作者
     plugin_author = "Cxquang"
     # 作者主页
@@ -1845,6 +1866,17 @@ class BotHostingRenew(_PluginBase):
         launch_kwargs: Dict[str, Any] = {"args": args}
         if proxy:
             launch_kwargs["proxy"] = {"server": proxy}
+        # 优先用真实 Google Chrome（brands 含 "Google Chrome"），
+        # Playwright 自带 Chromium 的 UA-CH brands 只有 "Chromium"，
+        # 与 UA 里的 Chrome/xxx 不一致，Cloudflare 挑战会拒发 token
+        for _ch in ("chrome", "msedge"):
+            try:
+                p.chromium.launch(channel=_ch, headless=True, args=["--no-sandbox"]).close()
+                launch_kwargs["channel"] = _ch
+                log(f"使用系统已安装的真实浏览器内核: {_ch}")
+                break
+            except Exception:
+                continue
 
         xvfb_proc = None
         if os.name == "nt":
@@ -1895,7 +1927,7 @@ class BotHostingRenew(_PluginBase):
 
             # 2. 启动 Xvfb（stderr 保留，便于诊断）
             xvfb_proc = subprocess.Popen(
-                ["Xvfb", XVFB_DISPLAY, "-screen", "0", "1366x900x24",
+                ["Xvfb", XVFB_DISPLAY, "-screen", "0", "1920x1080x24",
                  "-nolisten", "tcp"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             )
@@ -2309,7 +2341,8 @@ class BotHostingRenew(_PluginBase):
                     last_report = time.time()
                     st = self.__turnstile_state(page)
                     log(f"等待 token 中: present={st.get('present')} token={st.get('token')} "
-                        f"ts={st.get('ts')}")
+                        f"inps={st.get('inps')} widgets={st.get('widgets')} ts={st.get('ts')} "
+                        f"brands={st.get('env', {}).get('brands')}")
                     self.__turnstile_frame_report(page, log)
                 page.wait_for_timeout(2000)
             log(f"{wait_sec} 秒内未拿到 token，换一种点击方式")
@@ -2332,11 +2365,18 @@ class BotHostingRenew(_PluginBase):
             return
         for i, fr in enumerate(frames[:2]):
             try:
-                info = fr.evaluate("""() => ({
-                    ready: document.readyState,
-                    text: (document.body ? (document.body.innerText || '') : '').slice(0, 160),
-                    widgets: document.querySelectorAll('input, button, a').length,
-                })""")
+                info = fr.evaluate("""() => {
+                    var b = document.body;
+                    var html = b ? (b.innerHTML || '') : '';
+                    return {
+                        ready: document.readyState,
+                        text: (b ? (b.innerText || '') : '').slice(0, 160),
+                        ninputs: document.querySelectorAll('input').length,
+                        nbtn: document.querySelectorAll('button, a').length,
+                        htmlLen: html.length,
+                        html: html.slice(0, 260),
+                    };
+                }""")
             except Exception as e:
                 info = {"err": str(e)[:80]}
             log(f"[ts] 帧{i} {fr.url[:90]} -> {info}")
