@@ -367,7 +367,7 @@ class BotHostingRenew(_PluginBase):
     # 插件图标
     plugin_icon = "https://bot-hosting.net/favicon.ico"
     # 插件版本
-    plugin_version = "1.5.1"
+    plugin_version = "1.6.0"
     # 插件作者
     plugin_author = "Cxquang"
     # 作者主页
@@ -397,6 +397,7 @@ class BotHostingRenew(_PluginBase):
     _onlyonce = False
     _use_seleniumbase = False
     _login_priority = LOGIN_PRIORITY_PASSWORD
+    _browser_proxy = ""
     # 运行状态
     _last_result = None
     _xvfb_active = False
@@ -411,6 +412,7 @@ class BotHostingRenew(_PluginBase):
             self._notify = config.get("notify") or NOTIFY_ALWAYS
             self._renew_attempt = config.get("renew_attempt", True)
             self._proxy = (config.get("proxy") or "").strip()
+            self._browser_proxy = (config.get("browser_proxy") or "").strip()
             self._password = (config.get("password") or "").strip()
             self._renew_mode = config.get("renew_mode") or RENEW_MODE_BOTH
             self._gh_token = (config.get("gh_token") or "").strip()
@@ -441,6 +443,7 @@ class BotHostingRenew(_PluginBase):
             "notify": self._notify,
             "renew_attempt": self._renew_attempt,
             "proxy": self._proxy,
+            "browser_proxy": self._browser_proxy,
             "password": self._password,
             "renew_mode": self._renew_mode,
             "gh_token": self._gh_token,
@@ -1471,6 +1474,20 @@ class BotHostingRenew(_PluginBase):
                     },
                     "permissions": ["notifications"],
                 }
+                # 浏览器代理：配了就把浏览器与 Turnstile 一起改出口（对齐参考项目）
+                if self._browser_proxy:
+                    _bp = self._browser_proxy
+                    if "://" not in _bp:
+                        _bp = "http://" + _bp
+                    ctx_kwargs["proxy"] = {"server": _bp}
+                    log(f"浏览器挂载代理: {self.__mask_proxy(_bp)}（Turnstile 同走该出口）")
+                    _geo = self.__detect_geo(_bp, log)
+                    if _geo.get("timezone"):
+                        ctx_kwargs["timezone_id"] = _geo["timezone"]
+                        log(f"浏览器时区对齐出口IP: {_geo['timezone']}"
+                            f"（出口 IP {_geo.get('ip') or '未知'}，{_geo.get('country') or ''}）")
+                else:
+                    log("浏览器直连（未配置浏览器代理）")
                 context = None
                 loaded_state = False
                 if os.path.exists(STORAGE_STATE_PATH):
@@ -3049,6 +3066,24 @@ class BotHostingRenew(_PluginBase):
         """代理地址脱敏，避免日志泄露账号密码"""
         return re.sub(r"//([^:@/]+):([^@/]+)@", r"//\1:***@", proxy)
 
+    def __detect_geo(self, proxy: str, log=None) -> dict:
+        """通过出口 IP 查时区/国家，用于浏览器时区对齐（走代理或直连均可）"""
+        try:
+            r = requests.get(
+                "http://ip-api.com/json/?fields=status,countryCode,timezone,query",
+                proxies={"http": proxy, "https": proxy} if proxy else None,
+                timeout=15,
+            )
+            data = r.json() if r.status_code == 200 else {}
+            if data.get("status") == "success":
+                return {"timezone": data.get("timezone") or "",
+                        "country": data.get("countryCode") or "",
+                        "ip": data.get("query") or ""}
+        except Exception as e:
+            if log:
+                log(f"出口 IP 探测失败（忽略）: {e}")
+        return {}
+
     def __req_proxies(self) -> Optional[dict]:
         """仅 GitHub API 备用方案使用代理；浏览器与站点接口一律直连（家用网络干净）"""
         if not self._proxy:
@@ -3456,13 +3491,25 @@ class BotHostingRenew(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
-                                "props": {"cols": 12, "md": 8},
+                                "props": {"cols": 12, "md": 6},
                                 "content": [{
                                     "component": "VTextField",
                                     "props": {
                                         "model": "proxy",
                                         "label": "代理（可选，GitHub API 与 Discord 登录用）",
-                                        "placeholder": "http://user:pass@host:port，留空时 Discord 登录使用容器 PROXY_HOST；浏览器与 bot-hosting 始终直连",
+                                        "placeholder": "http://user:pass@host:port，留空时 Discord 登录使用容器 PROXY_HOST",
+                                    },
+                                }]
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "browser_proxy",
+                                        "label": "浏览器代理（可选，过 Cloudflare 用）",
+                                        "placeholder": "http://user:pass@host:port，留空直连；填写后浏览器与 Turnstile 全部走该代理，并按出口 IP 自动对齐时区",
                                     },
                                 }]
                             },
@@ -3549,6 +3596,7 @@ class BotHostingRenew(_PluginBase):
             "notify": NOTIFY_ALWAYS,
             "renew_attempt": True,
             "proxy": "",
+            "browser_proxy": "",
             "renew_mode": RENEW_MODE_BOTH,
             "gh_token": "",
             "gh_repo": "Cxquang/Auto-Renew-Bothosting",
