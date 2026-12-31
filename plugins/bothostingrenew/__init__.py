@@ -357,17 +357,20 @@ NOTIFY_OFF = "off"           # 关闭通知
 # 登录方式优先级
 LOGIN_PRIORITY_PASSWORD = "password"  # 账号密码优先（默认）
 LOGIN_PRIORITY_DISCORD = "discord"    # Discord Token 优先
+# 手动续期提醒默认值
+DEFAULT_REMIND_CRON = "0 */6 * * *"   # 每 6 小时检查一次
+DEFAULT_REMIND_HOURS = 24             # 到期前多少小时内开始提醒
 
 
 class BotHostingRenew(_PluginBase):
     # 插件名称
     plugin_name = "Bot-Hosting自动续期"
     # 插件描述
-    plugin_desc = "Bot-Hosting.net 免费套餐自动续期（4天一期）：可选先插件浏览器续期、失败转 Action / 直接走 Action / 仅插件续期；对齐 eooce 原项目模拟登录与 Turnstile 处理（预注入 api.js、CDP 穿透定位、xdotool 真实点击、25~30 秒点击节奏、广告插页处理）；登录方式优先级可选账号密码 / Discord Token"
+    plugin_desc = "Bot-Hosting.net 免费套餐自动续期（4天一期）：可选先插件浏览器续期、失败转 Action / 直接走 Action / 仅插件续期；对齐 eooce 原项目模拟登录与 Turnstile 处理（预注入 api.js、CDP 穿透定位、xdotool 真实点击、25~30 秒点击节奏、广告插页处理）；登录方式优先级可选账号密码 / Discord Token；新增手动续期定时提醒：到期前可配置小时数内或已过期时按独立周期推送通知"
     # 插件图标
     plugin_icon = "https://bot-hosting.net/favicon.ico"
     # 插件版本
-    plugin_version = "1.6.1"
+    plugin_version = "1.7.0"
     # 插件作者
     plugin_author = "Cxquang"
     # 作者主页
@@ -398,6 +401,10 @@ class BotHostingRenew(_PluginBase):
     _use_seleniumbase = False
     _login_priority = LOGIN_PRIORITY_PASSWORD
     _browser_proxy = ""
+    _manual_remind = True
+    _manual_remind_cron = DEFAULT_REMIND_CRON
+    _manual_remind_hours = DEFAULT_REMIND_HOURS
+    _last_remind = None
     # 运行状态
     _last_result = None
     _xvfb_active = False
@@ -422,6 +429,12 @@ class BotHostingRenew(_PluginBase):
             self._onlyonce = config.get("onlyonce") or False
             self._use_seleniumbase = config.get("use_seleniumbase") or False
             self._login_priority = config.get("login_priority") or LOGIN_PRIORITY_PASSWORD
+            self._manual_remind = config.get("manual_remind", True)
+            self._manual_remind_cron = (config.get("manual_remind_cron") or DEFAULT_REMIND_CRON).strip()
+            try:
+                self._manual_remind_hours = max(1, int(float(config.get("manual_remind_hours", DEFAULT_REMIND_HOURS))))
+            except (TypeError, ValueError):
+                self._manual_remind_hours = DEFAULT_REMIND_HOURS
             # 立即执行一次：开启并保存后触发，执行完自动关闭
             if self._onlyonce:
                 self._onlyonce = False
@@ -453,6 +466,9 @@ class BotHostingRenew(_PluginBase):
             "onlyonce": onlyonce,
             "use_seleniumbase": self._use_seleniumbase,
             "login_priority": self._login_priority,
+            "manual_remind": self._manual_remind,
+            "manual_remind_cron": self._manual_remind_cron,
+            "manual_remind_hours": self._manual_remind_hours,
         })
 
     def get_state(self) -> bool:
@@ -480,6 +496,11 @@ class BotHostingRenew(_PluginBase):
             "endpoint": self.api_status,
             "methods": ["GET"],
             "summary": "查询 Bot-Hosting 续期状态",
+        }, {
+            "path": "/remind",
+            "endpoint": self.api_remind,
+            "methods": ["GET", "POST"],
+            "summary": "立即检查并推送 Bot-Hosting 手动续期提醒",
         }]
 
     def api_run(self, **kwargs) -> Dict[str, Any]:
@@ -487,26 +508,47 @@ class BotHostingRenew(_PluginBase):
         self.run_once()
         return {"code": 0, "msg": "执行完成，详见消息通知或插件详情页"}
 
+    def api_remind(self, **kwargs) -> Dict[str, Any]:
+        """API：立即执行一次手动续期提醒检查"""
+        result = self.run_manual_reminder()
+        return {"code": 0, "msg": "已检查手动续期提醒", "data": result or {}}
+
     def api_status(self, **kwargs) -> Dict[str, Any]:
         """API：查询状态"""
         return {"code": 0, "msg": "ok", "data": self._last_result or {}}
 
     def get_service(self) -> List[dict]:
-        """定时服务"""
-        if self._enabled and self._cron:
+        """定时任务：自动续期 + 手动续期提醒（各自独立调度，互不影响）"""
+        if not self._enabled:
+            return []
+        services: List[dict] = []
+        if self._cron:
             try:
                 trigger = CronTrigger.from_crontab(self._cron)
             except Exception as e:
                 logger.error(f"Bot-Hosting cron 表达式错误: {self._cron} - {e}")
-                return []
-            return [{
-                "id": "BotHostingRenew",
-                "name": "Bot-Hosting 自动续期",
-                "trigger": trigger,
-                "func": self.run_once,
-                "kwargs": {},
-            }]
-        return []
+            else:
+                services.append({
+                    "id": "BotHostingRenew",
+                    "name": "Bot-Hosting 自动续期",
+                    "trigger": trigger,
+                    "func": self.run_once,
+                    "kwargs": {},
+                })
+        if self._manual_remind:
+            try:
+                remind_trigger = CronTrigger.from_crontab(self._manual_remind_cron)
+            except Exception as e:
+                logger.error(f"Bot-Hosting 提醒 cron 表达式错误: {self._manual_remind_cron} - {e}")
+            else:
+                services.append({
+                    "id": "BotHostingRenewManualReminder",
+                    "name": "Bot-Hosting 手动续期提醒",
+                    "trigger": remind_trigger,
+                    "func": self.run_manual_reminder,
+                    "kwargs": {},
+                })
+        return services
 
     @eventmanager.register(EventType.PluginAction)
     def handle_command(self, event: Event):
@@ -546,6 +588,138 @@ class BotHostingRenew(_PluginBase):
             self.save_data("last_result", result)
             self.__notify_result(result)
         logger.info("Bot-Hosting 自动续期执行完毕")
+
+    # ------------------------------------------------------------------
+    # 手动续期提醒
+    # ------------------------------------------------------------------
+
+    def run_manual_reminder(self) -> Optional[dict]:
+        """定时检查到期时间，临期 / 已过期 / 无法查询时推送手动续期提醒
+
+        独立于自动续期任务与「通知策略」，只受「手动续期定时提醒」开关控制。
+        每次检查（按提醒 Cron）在提醒窗口内都会推送一条，续期成功后到期时间延后会自动停止。
+        """
+        if not self._enabled or not self._manual_remind or not self.get_state():
+            return None
+        try:
+            status, login_note = self.__reminder_query_status()
+            now = datetime.now(CN_TZ)
+            expiry_raw = status.get("expiry")
+            exp_dt = self.__parse_time(expiry_raw) if expiry_raw else None
+            result = {
+                "state": "",
+                "notified": False,
+                "title": "",
+                "detail": "",
+                "expiry": expiry_raw or "",
+                "time": self.__now_str(),
+                "login_note": login_note,
+            }
+            if status.get("need_relogin") or (status.get("error") and not exp_dt):
+                result["state"] = "error"
+                result["title"] = "无法确认到期时间，请手动查看账单页"
+                result["detail"] = status.get("error") or "登录状态已失效，账单页需要重新登录"
+            elif not exp_dt:
+                result["state"] = "error"
+                result["title"] = "无法确认到期时间，请手动查看账单页"
+                result["detail"] = "账单页没有返回可识别的到期时间"
+
+            if result["state"] == "error":
+                # 查询异常（网络/登录失效）时每天最多提醒一次，避免每轮检查都刷屏
+                previous = self.get_data("last_remind") or {}
+                same_day_error = (previous.get("state") == "error"
+                                  and previous.get("notified")
+                                  and str(previous.get("time") or "")[:10] == result["time"][:10])
+                if not same_day_error:
+                    result["notified"] = True
+                    self.__send_manual_reminder(result["title"], result["detail"], None, login_note)
+            else:
+                remain_hours = (exp_dt - now).total_seconds() / 3600
+                if remain_hours > self._manual_remind_hours:
+                    result["state"] = "waiting"
+                    result["title"] = "尚未到提醒时间"
+                    result["detail"] = (f"距离到期还剩 {self.__fmt_remain(remain_hours)}，"
+                                        f"到期前 {self._manual_remind_hours} 小时内开始提醒")
+                else:
+                    if remain_hours > 0:
+                        result["state"] = "expiring"
+                        result["title"] = "即将到期，请手动续期"
+                        result["detail"] = f"距离到期还剩 {self.__fmt_remain(remain_hours)}"
+                    else:
+                        result["state"] = "expired"
+                        result["title"] = "订阅已过期，请尽快手动续期"
+                        result["detail"] = f"已过期 {self.__fmt_remain(-remain_hours)}"
+                    result["notified"] = True
+                    self.__send_manual_reminder(result["title"], result["detail"], exp_dt, login_note)
+            self._last_remind = result
+            self.save_data("last_remind", result)
+            logger.info(f"Bot-Hosting 手动续期提醒检查: {result['title']}；{result['detail']}；"
+                        f"已推送={result['notified']}")
+            return result
+        except Exception as e:
+            logger.error(f"Bot-Hosting 手动续期提醒检查异常: {e}\n{traceback.format_exc()}")
+            return None
+
+    def __reminder_query_status(self) -> Tuple[dict, str]:
+        """提醒检查用：只读查询账单页状态；session_token 失效时尝试 Discord OAuth 换新"""
+        login_note = ""
+        if self._session_token:
+            status = self.__query_status(self._session_token)
+        else:
+            status = {"need_relogin": True, "expiry": None, "opens_at": None,
+                      "tier": None, "status": None,
+                      "error": "未配置 session_token，无法查询账单页到期时间"}
+        if status.get("need_relogin") and self._discord_token:
+            logger.info("Bot-Hosting 提醒检查：session_token 失效，尝试 Discord OAuth 换新")
+            new_token = self.__discord_login()
+            if new_token:
+                self._session_token = new_token
+                self.__save_config()
+                status = self.__query_status(new_token)
+                login_note = "已通过 Discord 自动刷新登录状态"
+            else:
+                login_note = "Discord 自动登录也未成功，请更新 session_token 或 Discord Token"
+        return status, login_note
+
+    def __send_manual_reminder(self, title: str, detail: str = "",
+                               exp_dt: Optional[datetime] = None,
+                               login_note: str = ""):
+        """推送手动续期提醒（独立文案，不受自动续期「通知策略」限制）"""
+        lines = ["⚠️ Bot-Hosting 手动续期提醒", "", title]
+        if self._email:
+            lines.append(f"👤 账户: {self.__mask_email(self._email)}")
+        if exp_dt is not None:
+            lines.append(f"📅 到期时间: {self.__fmt_dt(exp_dt)}（北京时间）")
+        if detail:
+            lines.append("")
+            lines.append(detail)
+        lines.append("")
+        lines.append(f"👉 请打开账单页手动续期：{BILLINGS_URL}")
+        lines.append(f"🔔 检查周期: {self._manual_remind_cron}；到期前 {self._manual_remind_hours} 小时内"
+                     "每次检查都会提醒，续期成功后自动停止。")
+        if login_note:
+            lines.append(login_note)
+        lines.append(f"⏱️ 检查时间: {self.__now_str()}")
+        self.post_message(
+            mtype=NotificationType.Plugin,
+            title="Bot-Hosting 手动续期提醒",
+            text="\n".join(lines),
+        )
+
+    @staticmethod
+    def __fmt_remain(hours: float) -> str:
+        """把剩余小时数格式化为「X 天 X 小时 X 分钟」"""
+        total_minutes = max(0, int(round(hours * 60)))
+        days, total_minutes = divmod(total_minutes, 1440)
+        h, m = divmod(total_minutes, 60)
+        parts = []
+        if days:
+            parts.append(f"{days} 天")
+        if h:
+            parts.append(f"{h} 小时")
+        if m or not parts:
+            parts.append(f"{m} 分钟")
+        return " ".join(parts)
 
     def __do_renew_flow(self) -> dict:
         """完整续期流程，返回结果 dict"""
@@ -3604,6 +3778,66 @@ class BotHostingRenew(_PluginBase):
                             },
                         ]
                     },
+                    # 手动续期定时提醒
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [{
+                                    "component": "VSwitch",
+                                    "props": {
+                                        "model": "manual_remind",
+                                        "label": "手动续期定时提醒（独立开关）",
+                                    },
+                                }]
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "manual_remind_cron",
+                                        "label": "提醒检查周期（Cron）",
+                                        "placeholder": "0 */6 * * * （每 6 小时检查一次）",
+                                    },
+                                }]
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "manual_remind_hours",
+                                        "label": "提前提醒（小时）",
+                                        "placeholder": "24（到期前 24 小时内开始提醒，已过期也会提醒）",
+                                    },
+                                }]
+                            },
+                        ]
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [{
+                                    "component": "VAlert",
+                                    "props": {
+                                        "type": "info",
+                                        "variant": "tonal",
+                                        "text": "手动续期提醒：独立于上方「通知策略」和自动续期任务（即使「通知策略」选了仅失败通知或关闭通知，提醒开关开启时仍会推送）。"
+                                        "按检查周期查询账单页到期时间，进入提前提醒窗口或已过期时推送通知（附账单页链接）；"
+                                        "续期成功后到期时间延后会自动停止提醒。到期时间查询失败（如登录失效、网络异常）时每天最多提醒一次，避免刷屏。",
+                                    },
+                                }]
+                            },
+                        ]
+                    },
                     # 立即执行一次
                     {
                         "component": "VRow",
@@ -3672,6 +3906,9 @@ class BotHostingRenew(_PluginBase):
             "onlyonce": False,
             "use_seleniumbase": False,
             "login_priority": LOGIN_PRIORITY_PASSWORD,
+            "manual_remind": True,
+            "manual_remind_cron": DEFAULT_REMIND_CRON,
+            "manual_remind_hours": DEFAULT_REMIND_HOURS,
         }
 
     def get_page(self) -> List[dict]:
@@ -3701,6 +3938,20 @@ class BotHostingRenew(_PluginBase):
         content = [
             {"component": "VRow", "content": attrs},
         ]
+        remind = self._last_remind or self.get_data("last_remind") or {}
+        if self._manual_remind:
+            remind_text = (f"手动续期提醒：已开启（检查周期 {self._manual_remind_cron}，"
+                           f"到期前 {self._manual_remind_hours} 小时内或已过期时推送）")
+            if remind.get("time"):
+                remind_text += f"\n最近检查：{remind.get('time')} · {remind.get('title') or '—'}"
+                if remind.get("detail"):
+                    remind_text += f"（{remind.get('detail')}）"
+        else:
+            remind_text = "手动续期提醒：未开启"
+        content.append({
+            "component": "VAlert",
+            "props": {"type": "info", "variant": "tonal", "text": remind_text},
+        })
         if r.get("detail"):
             content.append({
                 "component": "VAlert",
